@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
+from email.message import Message
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
@@ -9,11 +10,12 @@ from threading import Barrier, BrokenBarrierError, Event, Lock, Thread
 from time import monotonic
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 import gelbooru_downloader as app
 from gelbooru_core import config as app_config
-from gelbooru_core.client import GelbooruClient
+from gelbooru_core.client import DownloadError, GelbooruClient
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -156,6 +158,26 @@ class DownloaderTest(unittest.TestCase):
         self.assertEqual(self.run_config(**settings, output_root="compatible")[0], 0)
         self.assertNotIn("api_key", self.server.requests[0][1])
         self.assertNotIn("user_id", self.server.requests[0][1])
+
+    def test_media_referer_only_for_official_https_hosts(self):
+        client = GelbooruClient(
+            base_url=app_config.OFFICIAL_BASE_URL,
+            credentials={"user_id": "42", "api_key": "dummy"}, delay=0, retries=0,
+        )
+        with patch("gelbooru_core.client.build_opener") as build:
+            open_request = build.return_value.open
+            for url, expected in (
+                ("https://img4.gelbooru.com/image.png", "https://gelbooru.com/"),
+                ("https://img4.gelbooru.com.example.test/image.png", None),
+                ("http://img4.gelbooru.com/image.png", None),
+            ):
+                with self.subTest(url=url):
+                    open_request.side_effect = HTTPError(url, 404, "Not found", Message(), None)
+                    with self.assertRaisesRegex(DownloadError, "HTTP 404"):
+                        client.download_media(url, self.root / "image.part")
+                    request = open_request.call_args.args[0]
+                    self.assertEqual(request.get_header("Referer"), expected)
+                    self.assertEqual(request.full_url, url)
 
     def test_parallel_cap_and_failed_download_frees_limit_slot(self):
         pair = Barrier(2, timeout=3)

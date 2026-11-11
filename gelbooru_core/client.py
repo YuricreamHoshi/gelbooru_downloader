@@ -130,18 +130,35 @@ class GelbooruClient:
 
     def download_media(self, url: str | None, part_path: Path) -> tuple[int, str]:
         try:
-            _media_url(url)
+            target = _media_url(url)
         except ValueError:
             raise DownloadError("post has no valid original file URL") from None
+
+        host = target.hostname or ""
+        referer = None
+        if (
+            self._base_url == config.OFFICIAL_BASE_URL
+            and target.scheme == "https"
+            and target.port in (None, 443)
+            and (host == "gelbooru.com" or host.endswith(".gelbooru.com"))
+        ):
+            # The official CDN sends bare media requests to the post page.
+            referer = f"{config.OFFICIAL_BASE_URL}/"
         try:
-            return self._fetch(url, lambda response: _stream_media(response, part_path, self.check_running))
+            return self._fetch(
+                url, lambda response: _stream_media(response, part_path, self.check_running),
+                referer=referer,
+            )
         except OSError as error:
             self.stop(error)
             raise
 
-    def _fetch(self, url, read, *, api=False):
+    def _fetch(self, url, read, *, api=False, referer: str | None = None):
         label = "API request" if api else "media download"
-        request = Request(url, headers={"User-Agent": "gelbooru_downloader/1.0"})
+        headers = {"User-Agent": "gelbooru_downloader/1.0"}
+        if referer is not None:
+            headers["Referer"] = referer
+        request = Request(url, headers=headers)
         if not hasattr(self._thread, "opener"):
             self._thread.opener = build_opener(_NoRedirect())
         retry_at = 0.0
