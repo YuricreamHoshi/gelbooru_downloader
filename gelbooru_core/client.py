@@ -1,0 +1,193 @@
+"""Gelbooru post queries and original media transfers."""
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import hashlib
+from http.client import HTTPException, HTTPResponse
+import json
+import math
+from pathlib import Path
+import re
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import SplitResult, parse_qsl, urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from . import config
+from ._validation import http_url, unsigned_int
+
+
+PAGE_SIZE = 100
+_METADATA_FIELDS = ("tags", "rating", "score", "source", "width", "height")
+
+
+class DownloadError(RuntimeError):
+    pass
+
+
+class RateLimited(DownloadError):
+    pass
+
+
+class IncompleteTransfer(DownloadError):
+    pass
+
+
+@dataclass(frozen=True)
+class Post:
+    id: int | None
+    file_url: str | None
+    extension: str
+    metadata: dict[str, object]
+
+
+@dataclass(frozen=True)
+class Page:
+    posts: list[Post]
+    total: int | None
+    fingerprint: bytes
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _retry_after(value: str | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        if value.isascii() and value.isdecimal():
+            seconds = float(value)
+        else:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+class GelbooruClient:
+    def __init__(self, *, base_url: str, credentials: dict[str, str], delay: float, retries: int):
+        self._base_url = base_url
+        self._credentials = credentials.copy() if base_url == config.OFFICIAL_BASE_URL else {}
+        self._delay = delay
+        self._retries = retries
+        self._next_request = 0.0
+        self._opener = build_opener(_NoRedirect())
+
+    def fetch_page(self, tags: list[str], pid: int) -> Page:
+        params = {
+            "page": "dapi", "s": "post", "q": "index", "json": 1,
+            "tags": " ".join(tags), "limit": PAGE_SIZE, "pid": pid,
+            **self._credentials,
+        }
+        url = f"{self._base_url}/index.php?{urlencode(params)}"
+        raw_posts, total = self._fetch(url, lambda response: _read_page(response, pid), api=True)
+        posts = [_normalize_post(raw) for raw in raw_posts]
+        identity = [post.id or raw for post, raw in zip(posts, raw_posts)]
+        fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).digest()
+        return Page(posts, total, fingerprint)
+
+    def download_media(self, url: str | None, part_path: Path) -> tuple[int, str]:
+        try:
+            _media_url(url)
+        except ValueError:
+            raise DownloadError("post has no valid original file URL") from None
+        return self._fetch(url, lambda response: _stream_media(response, part_path))
+
+    def _fetch(self, url, read, *, api=False):
+        label = "API request" if api else "media download"
+        request = Request(url, headers={"User-Agent": "gelbooru_downloader/1.0"})
+        for attempt in range(self._retries + 1):
+            wait = self._next_request - time.monotonic()
+            while wait > 0:
+                time.sleep(min(wait, 60))
+                wait = self._next_request - time.monotonic()
+            self._next_request = time.monotonic() + self._delay
+            wait = None
+            try:
+                with self._opener.open(request, timeout=60) as response:
+                    return read(response)
+            except HTTPError as error:
+                code = error.code
+                wait = _retry_after(error.headers.get("Retry-After"))
+                error.close()
+                if api and code in (401, 403):
+                    raise DownloadError("API access denied. Check user_id and api_key in config.json.") from None
+                if code != 429 and not 500 <= code <= 599:
+                    raise DownloadError(f"{label} returned HTTP {code}") from None
+                if code == 429 and attempt == self._retries:
+                    raise RateLimited(f"{label} still rate limited (HTTP 429)") from None
+                failure = f"{label} returned HTTP {code}"
+            except (URLError, TimeoutError, ConnectionError, HTTPException, IncompleteTransfer):
+                failure = f"{label} failed or returned an incomplete response"
+            if attempt == self._retries:
+                raise DownloadError(failure) from None
+            backoff = wait if wait is not None else min(2 ** min(attempt, 6), 60)
+            self._next_request = max(self._next_request, time.monotonic() + backoff)
+
+
+def _read_page(response: HTTPResponse, pid: int) -> tuple[list[object], int | None]:
+    try:
+        payload = json.load(response)
+    except (UnicodeError, ValueError, RecursionError):
+        raise DownloadError("API returned invalid JSON") from None
+    if payload == []:
+        return [], None
+    if not isinstance(payload, dict) or str(payload.get("success")).lower() == "false" or payload.get("error"):
+        raise DownloadError("API returned an error or an invalid post page")
+
+    attributes = payload.get("@attributes")
+    total = unsigned_int(attributes.get("count")) if isinstance(attributes, dict) else None
+    posts = payload.get("post")
+    if isinstance(posts, dict):
+        posts = [posts]
+    if "post" not in payload and total is not None and pid * PAGE_SIZE >= total:
+        posts = []
+    if not isinstance(posts, list):
+        raise DownloadError("API response is missing a valid post list")
+    return posts, total
+
+
+def _media_url(value: object) -> SplitResult:
+    parsed = http_url(value)
+    if any(key.lower() in {"api_key", "user_id"} for key, _ in parse_qsl(parsed.query)):
+        raise ValueError("media URL contains a credential parameter")
+    return parsed
+
+
+def _normalize_post(raw: object) -> Post:
+    if not isinstance(raw, dict) or not (post_id := unsigned_int(raw.get("id"))):
+        return Post(None, None, ".bin", {})
+
+    metadata = {key: raw.get(key) for key in _METADATA_FIELDS}
+    url = raw.get("file_url")
+    try:
+        parsed = _media_url(url)
+    except ValueError:
+        return Post(post_id, None, ".bin", metadata)
+
+    extension = Path(parsed.path).suffix.lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,10}", extension) or extension == ".json":
+        extension = ".bin"
+    return Post(post_id, url, extension, metadata)
+
+
+def _stream_media(response: HTTPResponse, temporary: Path) -> tuple[int, str]:
+    if response.status != 200 or response.headers.get_content_type() in {"text/html", "application/json"}:
+        raise DownloadError("media endpoint did not return an original file")
+    expected = unsigned_int(response.headers.get("Content-Length"))
+    size = 0
+    digest = hashlib.sha256()
+    with temporary.open("wb") as output:
+        while chunk := response.read(1024 * 1024):
+            output.write(chunk)
+            size += len(chunk)
+            digest.update(chunk)
+    if not size or (expected is not None and size != expected):
+        raise IncompleteTransfer("empty or incomplete media file")
+    return size, digest.hexdigest()

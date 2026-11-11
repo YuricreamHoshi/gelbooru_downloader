@@ -1,0 +1,130 @@
+"""Save downloaded files, metadata, and completion records."""
+
+from collections.abc import Callable
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path, PureWindowsPath
+import re
+
+
+class StorageError(RuntimeError):
+    pass
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _tag_folder(tag: str) -> str:
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", tag).rstrip(" .")
+    safe = safe[:80].rstrip(" .") or "tag"
+    if PureWindowsPath(safe).is_reserved():
+        safe = f"_{safe}"
+    if safe != tag or "__" in tag:
+        safe += "-" + hashlib.sha256(tag.encode()).hexdigest()[:12]
+    return safe
+
+
+def _write_json(path: Path, data: dict) -> None:
+    temporary = path.with_name(f".{path.name}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as output:
+            json.dump(data, output, ensure_ascii=True, indent=2)
+            output.write("\n")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _load_manifest(path: Path, tags: list[str], base_url: str) -> dict:
+    query = {"tags": tags, "base_url": base_url}
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        manifest = {"version": 1, "query": query, "posts": {}}
+        _write_json(path, manifest)
+        return manifest
+    except (UnicodeError, ValueError, RecursionError):
+        raise StorageError("cannot read existing manifest.json") from None
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("version") != 1
+        or not isinstance(manifest.get("posts"), dict)
+    ):
+        raise StorageError("invalid manifest.json")
+    if manifest.get("query") != query:
+        raise StorageError("output directory belongs to a different query or API base URL")
+    return manifest
+
+
+class DownloadStore:
+    def __init__(self, *, output_root: Path, tags: list[str], base_url: str):
+        self._tags = tags.copy()
+        self._directory = output_root / "__".join(map(_tag_folder, self._tags))
+        self._directory.mkdir(parents=True, exist_ok=True)
+        self._manifest_path = self._directory / "manifest.json"
+        self._manifest = _load_manifest(self._manifest_path, self._tags, base_url)
+        self._posts = self._manifest["posts"]
+
+    def is_completed(self, post_id: int) -> bool:
+        record = self._posts.get(str(post_id))
+        if not isinstance(record, dict):
+            return False
+        filename = record.get("file")
+        metadata = f"{post_id}.json"
+        size = record.get("size")
+        if (
+            not isinstance(filename, str)
+            or not re.fullmatch(rf"{post_id}\.[a-z0-9]{{1,10}}", filename)
+            or filename == metadata
+            or record.get("metadata") != metadata
+            or type(size) is not int
+            or size <= 0
+        ):
+            return False
+        media_path = self._directory / filename
+        try:
+            return (
+                media_path.is_file()
+                and media_path.stat().st_size == size
+                and (self._directory / metadata).is_file()
+            )
+        except FileNotFoundError:
+            return False
+
+    def save(
+        self,
+        post_id: int,
+        extension: str,
+        metadata: dict[str, object],
+        download_media: Callable[[Path], tuple[int, str]],
+    ) -> None:
+        key = str(post_id)
+        if key in self._posts:
+            # Remove stale completion before publishing any replacement files.
+            del self._posts[key]
+            _write_json(self._manifest_path, self._manifest)
+
+        filename = f"{post_id}{extension}"
+        metadata_name = f"{post_id}.json"
+        temporary = self._directory / f".{filename}.part"
+        try:
+            size, digest = download_media(temporary)
+            temporary.replace(self._directory / filename)
+            _write_json(self._directory / metadata_name, {
+                **metadata, "id": post_id, "query_tags": self._tags, "fetched_at": _utc_now(),
+            })
+        finally:
+            temporary.unlink(missing_ok=True)
+
+        self._posts[key] = {
+            "file": filename, "metadata": metadata_name, "size": size,
+            "sha256": digest, "completed_at": _utc_now(),
+        }
+        _write_json(self._manifest_path, self._manifest)
+
+    def record_failure(self, post_id: int | None, message: str) -> None:
+        entry = {"post_id": post_id, "error": message, "timestamp": _utc_now()}
+        with (self._directory / "errors.jsonl").open("a", encoding="utf-8") as log:
+            log.write(json.dumps(entry) + "\n")

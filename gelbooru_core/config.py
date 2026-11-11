@@ -1,0 +1,87 @@
+"""Read and validate downloader configuration."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import re
+import sys
+
+from ._validation import http_url, unsigned_int
+
+
+OFFICIAL_BASE_URL = "https://gelbooru.com"
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Config:
+    tags: list[str]
+    limit: int | None
+    output_root: Path
+    delay: float
+    retries: int
+    base_url: str
+    credentials: dict[str, str] = field(repr=False)
+
+    @classmethod
+    def load(cls, path: Path) -> Config:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except OSError as error:
+            raise ConfigError(f"cannot read config file ({error.strerror})") from None
+        except json.JSONDecodeError as error:
+            raise ConfigError(f"invalid JSON at line {error.lineno}, column {error.colno}") from None
+        except (UnicodeError, ValueError, RecursionError):
+            raise ConfigError("config file must contain valid UTF-8 JSON") from None
+        if not isinstance(data, dict):
+            raise ConfigError("config file must contain a JSON object")
+        fields = {"tags", "limit", "output_root", "delay", "retries", "base_url", "user_id", "api_key"}
+        if data.keys() - fields:
+            raise ConfigError("unknown config field. Allowed fields: " + ", ".join(sorted(fields)))
+
+        tags = data.get("tags")
+        if not (
+            isinstance(tags, list)
+            and 1 <= len(tags) <= 2
+            and all(
+                isinstance(tag, str) and tag and not re.search(r"[\s\x00-\x1f\x7f\ud800-\udfff]", tag)
+                for tag in tags
+            )
+        ):
+            raise ConfigError("tags must contain one or two nonempty single tags")
+        limit = data.get("limit")
+        if "limit" in data and (type(limit) is not int or limit < 1):
+            raise ConfigError("limit must be a positive integer when specified")
+        root = data.get("output_root", "downloads")
+        if not isinstance(root, str) or not root.strip() or re.search(r"[\x00-\x1f\ud800-\udfff]", root):
+            raise ConfigError("output_root must be a nonempty path")
+        delay = data.get("delay", 1.0)
+        if type(delay) not in (int, float) or not 0 <= delay <= sys.float_info.max:
+            raise ConfigError("delay must be a finite nonnegative number")
+        retries = data.get("retries", 3)
+        if type(retries) is not int or retries < 0:
+            raise ConfigError("retries must be a nonnegative integer")
+        base_url = data.get("base_url", OFFICIAL_BASE_URL)
+        try:
+            base = http_url(base_url)
+            if base.query or base.fragment or "?" in base_url or "#" in base_url:
+                raise ValueError
+        except ValueError:
+            raise ConfigError("base_url must be an HTTP(S) base URL without credentials or query") from None
+
+        credentials = {}
+        if "user_id" in data or "api_key" in data:
+            user_id = unsigned_int(data.get("user_id"))
+            api_key = data.get("api_key")
+            if not user_id or not isinstance(api_key, str) or not api_key.strip() or not api_key.isprintable():
+                raise ConfigError("user_id and api_key must be supplied together and be valid")
+            credentials = {"user_id": str(user_id), "api_key": api_key}
+
+        return cls(
+            tags, limit, path.parent / root, float(delay), retries, base_url.rstrip("/"), credentials,
+        )

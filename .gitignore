@@ -1,0 +1,7 @@
+/config.json
+/downloads/
+__pycache__/
+
+# Keep developer documentation under docs/development/.
+/DESIGN.md
+/docs/development/
