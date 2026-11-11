@@ -28,18 +28,35 @@ python gelbooru_downloader.py
 
 ## 配置
 
-| 字段 | 默认值 | 说明 |
+| 字段 | 默认值 | 可用值 |
 | --- | --- | --- |
-| `tags` | 必填 | 一到两个 Gelbooru 标签，每个数组元素填写一个标签。 |
-| `limit` | 不限量 | 本次运行最多成功新增的帖子数，须为正整数。跳过和失败的帖子不占名额。 |
-| `parallel_downloads` | `1` | 每页最多同时下载的帖子数，须为正整数。设为 `1` 时串行下载。 |
-| `output_root` | `downloads` | 下载根目录。相对路径以配置文件所在目录为基准。 |
-| `delay` | `1.0` | 两次请求之间的最小间隔，单位为秒，所有下载线程共享。 |
-| `retries` | `3` | 每个请求遇到临时错误时的最大重试次数。设为 `0` 可关闭重试。 |
-| `base_url` | `https://gelbooru.com` | API 服务地址。 |
-| `user_id`、`api_key` | 未设置 | Gelbooru 账号凭据，需要时成对填写。 |
+| `tags` | 必填 | 包含一到两个字符串的数组，如 `["landscape"]` 或 `["landscape", "rating:general"]`。每个元素是一个不含空白的 Gelbooru 标签。 |
+| `limit` | 不限量 | 正整数，如 `20`。本次运行达到该数量的成功下载后停止。跳过和失败的帖子不占名额。不限量时省略此字段。 |
+| `parallel_downloads` | `1` | 正整数。`1` 表示串行，`4` 表示每页最多同时下载四个帖子。 |
+| `output_root` | `"downloads"` | 非空路径字符串，如 `"downloads"` 或 `"D:/Gelbooru"`。相对路径以配置文件所在目录为基准。 |
+| `delay` | `1.0` | 大于等于零的有限数字，如 `0.5`。单位为秒，所有线程共享此请求间隔。`0` 表示不额外设置请求间隔。 |
+| `retries` | `3` | 大于等于零的整数，如 `2`。`0` 表示每个请求只尝试一次。 |
+| `base_url` | `"https://gelbooru.com"` | HTTP 或 HTTPS 服务基础地址，如 `"http://127.0.0.1:8000"`。地址里不填账号、查询参数或片段。 |
+| `user_id` | 未设置 | Gelbooru 账号 ID。可以用正整数 `123456`，也可以用最多 20 位的数字字符串 `"123456"`。 |
+| `api_key` | 未设置 | Gelbooru API 密钥，填为带双引号的非空字符串。 |
 
-如果 API 拒绝访问，可在配置中加入 `user_id` 和 `api_key`。凭据只发送到官方 API，默认的 `config.json` 已被 Git 忽略。[Gelbooru 账号设置](https://gelbooru.com/index.php?page=account&s=options)
+下面的示例包含全部字段。省略可选字段即可使用默认值，配置不接受 `null`。
+
+```json
+{
+  "tags": ["landscape", "rating:general"],
+  "limit": 20,
+  "parallel_downloads": 4,
+  "output_root": "downloads",
+  "delay": 1.0,
+  "retries": 3,
+  "base_url": "https://gelbooru.com",
+  "user_id": 123456,
+  "api_key": "REPLACE_WITH_YOUR_API_KEY"
+}
+```
+
+需要认证时，登录后打开账号设置，找到 **API Access Credentials**。把 `user_id=` 后的数字和 `api_key=` 后的密钥分别填入对应字段。两个字段须成对提供，不使用凭据时一起省略。凭据只发送到官方 API，默认的 `config.json` 已被 Git 忽略。[Gelbooru 账号设置](https://gelbooru.com/index.php?page=account&s=options)
 
 ## 下载结果与续跑
 
