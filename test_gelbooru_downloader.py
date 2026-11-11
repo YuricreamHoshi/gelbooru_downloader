@@ -4,6 +4,7 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 import json
+from os import terminal_size
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, BrokenBarrierError, Event, Lock, Thread
@@ -53,11 +54,12 @@ class DownloaderTest(unittest.TestCase):
         self.output = self.root / "files" / "landscape"
         self.server.requests = []
 
-    def run_config(self, **settings):
+    def run_config(self, *, stdout=None, **settings):
         config = {"tags": ["landscape"], "base_url": self.url, "output_root": "files",
                   "delay": 0, "retries": 0, **settings}
         self.config.write_text(json.dumps(config), encoding="utf-8")
-        with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
+        output = stdout if stdout is not None else StringIO()
+        with redirect_stdout(output), redirect_stderr(StringIO()) as errors:
             status = app.main(["--config", str(self.config)])
         return status, output.getvalue(), errors.getvalue()
 
@@ -93,6 +95,8 @@ class DownloaderTest(unittest.TestCase):
         status, output, error = self.run_config(limit=0)
         self.assertEqual(status, 0, error)
         self.assertIn("3/3 downloaded=1 skipped=2 failed=0", output)
+        self.assertNotIn("speed=", output)
+        self.assertNotIn("\x1b[", output)
         self.assertEqual([query["pid"] for path, query in self.server.requests if path == "/index.php"],
                          [["0"], ["1"], ["2"]])
         self.assertTrue((self.output / "3.png").is_file())
@@ -100,6 +104,88 @@ class DownloaderTest(unittest.TestCase):
         status, output, error = self.run_config()
         self.assertEqual(status, 0, error)
         self.assertIn("3/3 downloaded=0 skipped=3 failed=0", output)
+
+    def test_terminal_updates_active_files_and_erases_completed_rows(self):
+        both_rates = Event()
+        first_erased = Event()
+        second_updated = Event()
+        rates_seen = set()
+        frames = []
+        chunk = b"0" * (32 * 1024)
+        second_id = 12345678
+        second_name = f"{second_id}.png"
+
+        class TerminalOutput(StringIO):
+            def isatty(self):
+                return True
+
+            def write(self, value):
+                written = super().write(value)
+                if "\x1b[2K" not in value:
+                    return written
+                rows = [
+                    line.split("\n", 1)[0].split("\x1b", 1)[0].rstrip("\r")
+                    for line in value.split("\x1b[2K")[1:]
+                ]
+                frames.append(rows)
+                first = next((row for row in rows if row.startswith("1.png ")), "")
+                second = next((row for row in rows if row.startswith(f"{second_name} ")), "")
+                first_details = " ".join(first.split())
+                second_details = " ".join(second.split())
+                if first and second and "downloaded=0" in rows[0]:
+                    if "32.0 KiB / 64.0 KiB" in first_details and not first.endswith("  0 B/s"):
+                        rates_seen.add(1)
+                    if "32.0 KiB / ?" in second_details and not second.endswith("  0 B/s"):
+                        rates_seen.add(2)
+                    if rates_seen == {1, 2}:
+                        both_rates.set()
+                if both_rates.is_set() and not first and second and rows[-1] == "":
+                    first_erased.set()
+                if first_erased.is_set() and "64.0 KiB / ?" in second_details:
+                    second_updated.set()
+                return written
+
+        class SlowMediaHandler(Handler):
+            def do_GET(self):
+                if self.path not in ("/media/1.png", f"/media/{second_name}"):
+                    return super().do_GET()
+                first = self.path == "/media/1.png"
+                self.send_response(200)
+                if first:
+                    self.send_header("Content-Length", str(2 * len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                ready = (both_rates if first else first_erased).wait(6)
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                if ready and not first:
+                    second_updated.wait(6)
+
+        self.server.route = lambda _path, _query: self.page(1, second_id, total=2)
+        with (
+            patch.object(self.server, "RequestHandlerClass", SlowMediaHandler),
+            patch("gelbooru_core.terminal._enable_multiline", return_value=(True, None)),
+            patch("gelbooru_core.terminal.get_terminal_size", return_value=terminal_size((72, 24))),
+        ):
+            status, output, error = self.run_config(stdout=TerminalOutput(), limit=2, parallel_downloads=2)
+
+        self.assertEqual(status, 0, error)
+        self.assertTrue(both_rates.is_set(), output)
+        self.assertTrue(first_erased.is_set(), output)
+        self.assertTrue(second_updated.is_set(), output)
+        for frame in frames:
+            file_rows = [row for row in frame if row.startswith(("1.png ", f"{second_name} "))]
+            if len(file_rows) == 2:
+                first, second = file_rows
+                for marker in ("[", "]", " / "):
+                    self.assertEqual(first.index(marker), second.index(marker))
+                self.assertEqual(len(first), len(second))
+                self.assertLessEqual(len(first), 71)
+        self.assertEqual(frames[-1], [""])
+        self.assertNotIn(".json", output)
+        self.assertTrue((self.output / f"{second_id}.json").is_file())
+        self.assertIn("Finished: downloaded=2 skipped=0 failed=0", output)
 
     def test_partial_transfer_and_recovery(self):
         body = b"complete image"

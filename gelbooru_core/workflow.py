@@ -2,17 +2,34 @@
 
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from functools import partial
 from itertools import count
 from pathlib import Path
 from queue import Empty, Queue
+from threading import Lock
+from time import monotonic
 from typing import Literal
 
 from .client import DownloadError, GelbooruClient, Post, RateLimited
 from .storage import DownloadStore
 
 
-ProgressPhase = Literal["start", "post", "page", "empty"]
-ProgressReporter = Callable[[dict[str, int], int | None, ProgressPhase], None]
+ProgressPhase = Literal["start", "post", "page", "empty", "tick", "idle"]
+
+
+@dataclass
+class TransferProgress:
+    filename: str
+    total_bytes: int | None
+    started_at: float
+    attempt: int = 1
+    received_bytes: int = 0
+
+
+ProgressReporter = Callable[
+    [dict[str, int], int | None, ProgressPhase, int, tuple[TransferProgress, ...]], None,
+]
 
 
 def run(
@@ -28,9 +45,27 @@ def run(
     seen_posts: set[int] = set()
     seen_pages: set[bytes] = set()
     total = None
+    received_bytes = 0
+    active: dict[int, TransferProgress] = {}
+    progress_lock = Lock()
+
+    def start_transfer(post_id: int, filename: str, total_bytes: int | None) -> None:
+        with progress_lock:
+            previous = active.get(post_id)
+            attempt = 1 if previous is None else previous.attempt + 1
+            active[post_id] = TransferProgress(filename, total_bytes, monotonic(), attempt)
+
+    def record_bytes(post_id: int, size: int) -> None:
+        nonlocal received_bytes
+        with progress_lock:
+            received_bytes += size
+            active[post_id].received_bytes += size
 
     def report(phase: ProgressPhase) -> None:
-        on_progress(counts.copy(), total, phase)
+        with progress_lock:
+            byte_count = received_bytes
+            transfers = tuple(replace(transfer) for transfer in active.values())
+        on_progress(counts.copy(), total, phase, byte_count, transfers)
 
     def candidates(posts: list[Post]) -> Iterator[tuple[int, Post]]:
         for post in posts:
@@ -57,8 +92,6 @@ def run(
             page = client.fetch_page(tags, pid)
             if pid == 0:
                 total = page.total
-                if page.posts:
-                    report("start")
             if not page.posts:
                 report("empty")
                 return counts
@@ -67,6 +100,7 @@ def run(
                 raise DownloadError("API returned a repeated page")
             seen_pages.add(page.fingerprint)
 
+            report("start")
             posts = candidates(page.posts)
             while True:
                 client.check_running()
@@ -82,7 +116,11 @@ def run(
                     post_id, post = candidate
                     part = store.prepare(post_id, post.extension)
                     parts.add(part)
-                    future = executor.submit(client.download_media, post.file_url, part)
+                    future = executor.submit(
+                        client.download_media, post.file_url, part,
+                        on_start=partial(start_transfer, post_id, f"{post_id}{post.extension}"),
+                        on_bytes=partial(record_bytes, post_id),
+                    )
                     pending[future] = post_id, post, part
                     future.add_done_callback(completed.put)
 
@@ -92,9 +130,14 @@ def run(
                     # A timed wait lets Ctrl+C interrupt the main thread on Windows.
                     future = completed.get(timeout=0.2)
                 except Empty:
+                    report("tick")
                     continue
                 client.check_running()
                 post_id, post, part = pending.pop(future)
+                with progress_lock:
+                    finished = active.pop(post_id, None)
+                if finished is not None:
+                    report("tick")
                 try:
                     size, digest = future.result()
                 except RateLimited:
@@ -115,6 +158,7 @@ def run(
             report("page")
             if limit is not None and counts["downloaded"] >= limit:
                 return counts
+            report("idle")
     except BaseException:
         client.stop()
         raise

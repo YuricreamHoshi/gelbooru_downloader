@@ -128,7 +128,14 @@ class GelbooruClient:
         fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).digest()
         return Page(posts, total, fingerprint)
 
-    def download_media(self, url: str | None, part_path: Path) -> tuple[int, str]:
+    def download_media(
+        self,
+        url: str | None,
+        part_path: Path,
+        *,
+        on_start: Callable[[int | None], None] | None = None,
+        on_bytes: Callable[[int], None] | None = None,
+    ) -> tuple[int, str]:
         try:
             target = _media_url(url)
         except ValueError:
@@ -146,7 +153,10 @@ class GelbooruClient:
             referer = f"{config.OFFICIAL_BASE_URL}/"
         try:
             return self._fetch(
-                url, lambda response: _stream_media(response, part_path, self.check_running),
+                url,
+                lambda response: _stream_media(
+                    response, part_path, self.check_running, on_start, on_bytes,
+                ),
                 referer=referer,
             )
         except OSError as error:
@@ -241,10 +251,14 @@ def _normalize_post(raw: object) -> Post:
 
 def _stream_media(
     response: HTTPResponse, temporary: Path, check_running: Callable[[], None],
+    on_start: Callable[[int | None], None] | None,
+    on_bytes: Callable[[int], None] | None,
 ) -> tuple[int, str]:
     if response.status != 200 or response.headers.get_content_type() in {"text/html", "application/json"}:
         raise DownloadError("media endpoint did not return an original file")
     expected = unsigned_int(response.headers.get("Content-Length"))
+    if on_start is not None:
+        on_start(expected)
     size = 0
     digest = hashlib.sha256()
     with temporary.open("wb") as output:
@@ -253,6 +267,8 @@ def _stream_media(
             chunk = response.read1(1024 * 1024)
             if not chunk:
                 break
+            if on_bytes is not None:
+                on_bytes(len(chunk))
             output.write(chunk)
             size += len(chunk)
             digest.update(chunk)
