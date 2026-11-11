@@ -31,6 +31,7 @@ python gelbooru_downloader.py
 | 字段 | 默认值 | 可用值 |
 | --- | --- | --- |
 | `tags` | 必填 | 包含一到两个字符串的数组，如 `["landscape"]` 或 `["landscape", "rating:general"]`。每个元素是一个不含空白的 Gelbooru 标签。 |
+| `exclude` | `[]` | 要排除的 Gelbooru 标签或搜索元标签，如 `["comic", "animated"]`。每项填写一个不含空白的查询词，由程序添加前导 `-`。匹配任一排除项的帖子会从搜索结果中去掉。 |
 | `limit` | `0`（不限量） | 非负整数。设为 `0` 或省略时不限量。正整数（如 `20`）表示本次最多成功新增的帖子数，跳过和失败的帖子不占名额。 |
 | `parallel_downloads` | `1` | 正整数。`1` 表示串行，`4` 表示每页最多同时下载四个帖子。 |
 | `output_root` | `"downloads"` | 非空路径字符串，如 `"downloads"` 或 `"D:/Gelbooru"`。相对路径以配置文件所在目录为基准。 |
@@ -45,6 +46,7 @@ python gelbooru_downloader.py
 ```json
 {
   "tags": ["landscape", "rating:general"],
+  "exclude": ["comic", "animated"],
   "limit": 20,
   "parallel_downloads": 4,
   "output_root": "downloads",
@@ -63,5 +65,7 @@ python gelbooru_downloader.py
 交互式终端顶部显示下载计数和合计速度。下方每个正在传输的原文件占一行，显示进度条、已接收大小、总大小和下载速度。服务器未提供总大小时显示 `?`。传输结束后，对应行会清除。
 
 默认在 `downloads/` 下按标签组合建立目录，保存原文件 `<帖子 ID>.<扩展名>` 和元数据 `<帖子 ID>.json`。`manifest.json` 记录已完成的帖子、文件大小和 SHA-256，单帖失败原因写入 `errors.jsonl`。
+
+修改 `exclude` 后，原有 `tags` 对应的目录和 manifest 继续用于续跑。排除条件作用于本次搜索，已经下载的文件会保留。
 
 按 `Ctrl+C` 中断后，用同一份配置重新运行。如果帖子已记入 manifest、原文件和元数据都存在且原文件大小吻合，脚本会跳过它。未完成的帖子会重新下载。每次运行都重新计算 `limit` 的新增名额。

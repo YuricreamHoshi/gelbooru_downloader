@@ -71,23 +71,34 @@ class DownloaderTest(unittest.TestCase):
         }
 
     def test_config_pagination_and_optional_limit(self):
+        exclude = ["comic", "animated"]
+        filtered_query = ["landscape -comic -animated"]
+
         def route(path, query):
             if path == "/index.php":
                 page = int(query["pid"][0])
-                return self.page(*{0: (1,), 1: (1, 2, 3)}.get(page, ()))
+                ids = {0: (1,), 1: (1, 3, 2)}.get(page, ())
+                if query["tags"] == filtered_query:
+                    return self.page(*(post_id for post_id in ids if post_id != 3), total=2)
+                return self.page(*ids)
             return 200, {}, b"original"
 
         self.server.route = route
         self.assertEqual(self.run_config(limit=-1)[0], 2)
         self.assertEqual(self.run_config(limt=1)[0], 2)
+        self.assertEqual(self.run_config(exclude="comic")[0], 2)
+        for term in ("-comic", "two tags"):
+            status, _, error = self.run_config(exclude=[term])
+            self.assertEqual(status, 2)
+            self.assertIn("exclude", error)
         self.assertEqual(self.server.requests, [])
-        self.assertEqual(self.run_config(limit=1)[0], 0)
+        self.assertEqual(self.run_config(limit=1, exclude=[])[0], 0)
         self.assertEqual([path for path, _ in self.server.requests], ["/index.php", "/media/1.png"])
         self.server.requests.clear()
 
-        status, output, error = self.run_config(limit=1)
+        status, output, error = self.run_config(limit=1, exclude=exclude)
         self.assertEqual(status, 0, error)
-        self.assertIn("downloaded=1 skipped=1 failed=0", output)
+        self.assertIn("2/2 downloaded=1 skipped=1 failed=0", output)
         self.assertEqual([path for path, _ in self.server.requests],
                          ["/index.php", "/index.php", "/media/2.png"])
         self.server.requests.clear()
@@ -101,9 +112,15 @@ class DownloaderTest(unittest.TestCase):
                          [["0"], ["1"], ["2"]])
         self.assertTrue((self.output / "3.png").is_file())
 
-        status, output, error = self.run_config()
+        self.server.requests.clear()
+        status, output, error = self.run_config(exclude=exclude)
         self.assertEqual(status, 0, error)
-        self.assertIn("3/3 downloaded=0 skipped=3 failed=0", output)
+        self.assertIn("2/2 downloaded=0 skipped=2 failed=0", output)
+        self.assertEqual(
+            [(path, query.get("pid"), query.get("tags")) for path, query in self.server.requests],
+            [("/index.php", [str(page)], filtered_query) for page in range(3)],
+        )
+        self.assertTrue((self.output / "3.png").is_file())
 
     def test_terminal_updates_active_files_and_erases_completed_rows(self):
         both_rates = Event()

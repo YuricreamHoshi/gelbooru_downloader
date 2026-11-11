@@ -18,6 +18,14 @@ class ConfigError(ValueError):
     pass
 
 
+def _is_query_term(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and not re.search(r"[\s\x00-\x1f\x7f\ud800-\udfff]", value)
+    )
+
+
 @dataclass(frozen=True)
 class Config:
     tags: list[str]
@@ -28,6 +36,7 @@ class Config:
     retries: int
     base_url: str
     credentials: dict[str, str] = field(repr=False)
+    exclude: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: Path) -> Config:
@@ -42,7 +51,7 @@ class Config:
         if not isinstance(data, dict):
             raise ConfigError("config file must contain a JSON object")
         fields = {
-            "tags", "limit", "parallel_downloads", "output_root", "delay",
+            "tags", "exclude", "limit", "parallel_downloads", "output_root", "delay",
             "retries", "base_url", "user_id", "api_key",
         }
         if data.keys() - fields:
@@ -52,12 +61,14 @@ class Config:
         if not (
             isinstance(tags, list)
             and 1 <= len(tags) <= 2
-            and all(
-                isinstance(tag, str) and tag and not re.search(r"[\s\x00-\x1f\x7f\ud800-\udfff]", tag)
-                for tag in tags
-            )
+            and all(_is_query_term(tag) for tag in tags)
         ):
             raise ConfigError("tags must contain one or two nonempty single tags")
+        exclude = data.get("exclude", [])
+        if not isinstance(exclude, list) or any(
+            not _is_query_term(term) or term.startswith("-") for term in exclude
+        ):
+            raise ConfigError("exclude must be a list of nonempty single tags without a leading '-'")
         limit = data.get("limit", 0)
         if type(limit) is not int or limit < 0:
             raise ConfigError("limit must be a nonnegative integer")
@@ -91,5 +102,5 @@ class Config:
 
         return cls(
             tags, limit or None, parallel_downloads, path.parent / root, float(delay), retries,
-            base_url.rstrip("/"), credentials,
+            base_url.rstrip("/"), credentials, exclude=exclude,
         )

@@ -30,10 +30,11 @@ def main(argv: list[str] | None = None) -> int:
         store = DownloadStore(
             output_root=config.output_root, tags=config.tags, base_url=config.base_url,
         )
+        search_tags = config.tags + [f"-{term}" for term in config.exclude]
         progress = TerminalProgress(sys.stdout)
         try:
             counts = run(
-                client, store, tags=config.tags, limit=config.limit,
+                client, store, tags=search_tags, limit=config.limit,
                 parallel_downloads=config.parallel_downloads, on_progress=progress,
             )
         finally:
