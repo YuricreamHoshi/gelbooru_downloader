@@ -1,3 +1,4 @@
 {
-  "tags": ["landscape", "rating:general"]
+  "tags": ["landscape", "rating:general"],
+  "parallel_downloads": 1
 }

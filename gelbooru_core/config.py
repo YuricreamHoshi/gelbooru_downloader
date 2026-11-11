@@ -22,6 +22,7 @@ class ConfigError(ValueError):
 class Config:
     tags: list[str]
     limit: int | None
+    parallel_downloads: int
     output_root: Path
     delay: float
     retries: int
@@ -40,7 +41,10 @@ class Config:
             raise ConfigError("config file must contain valid UTF-8 JSON") from None
         if not isinstance(data, dict):
             raise ConfigError("config file must contain a JSON object")
-        fields = {"tags", "limit", "output_root", "delay", "retries", "base_url", "user_id", "api_key"}
+        fields = {
+            "tags", "limit", "parallel_downloads", "output_root", "delay",
+            "retries", "base_url", "user_id", "api_key",
+        }
         if data.keys() - fields:
             raise ConfigError("unknown config field. Allowed fields: " + ", ".join(sorted(fields)))
 
@@ -57,6 +61,9 @@ class Config:
         limit = data.get("limit")
         if "limit" in data and (type(limit) is not int or limit < 1):
             raise ConfigError("limit must be a positive integer when specified")
+        parallel_downloads = data.get("parallel_downloads", 1)
+        if type(parallel_downloads) is not int or parallel_downloads < 1:
+            raise ConfigError("parallel_downloads must be a positive integer")
         root = data.get("output_root", "downloads")
         if not isinstance(root, str) or not root.strip() or re.search(r"[\x00-\x1f\ud800-\udfff]", root):
             raise ConfigError("output_root must be a nonempty path")
@@ -83,5 +90,6 @@ class Config:
             credentials = {"user_id": str(user_id), "api_key": api_key}
 
         return cls(
-            tags, limit, path.parent / root, float(delay), retries, base_url.rstrip("/"), credentials,
+            tags, limit, parallel_downloads, path.parent / root, float(delay), retries,
+            base_url.rstrip("/"), credentials,
         )

@@ -59,7 +59,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         progress = _TerminalProgress()
         try:
-            counts = run(client, store, tags=config.tags, limit=config.limit, on_progress=progress)
+            counts = run(
+                client, store, tags=config.tags, limit=config.limit,
+                parallel_downloads=config.parallel_downloads, on_progress=progress,
+            )
         finally:
             progress.finish()
     except ConfigError as error:

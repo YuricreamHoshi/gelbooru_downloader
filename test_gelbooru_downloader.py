@@ -5,13 +5,15 @@ from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Barrier, BrokenBarrierError, Event, Lock, Thread
+from time import monotonic
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import gelbooru_downloader as app
 from gelbooru_core import config as app_config
+from gelbooru_core.client import GelbooruClient
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -154,6 +156,82 @@ class DownloaderTest(unittest.TestCase):
         self.assertEqual(self.run_config(**settings, output_root="compatible")[0], 0)
         self.assertNotIn("api_key", self.server.requests[0][1])
         self.assertNotIn("user_id", self.server.requests[0][1])
+
+    def test_parallel_cap_and_failed_download_frees_limit_slot(self):
+        pair = Barrier(2, timeout=3)
+        lock = Lock()
+        active = peak = 0
+
+        def route(path, _query):
+            nonlocal active, peak
+            if path == "/index.php":
+                return self.page(1, 2, 3, 4, 5, total=5)
+            post_id = int(Path(path).stem)
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                if post_id <= 4:
+                    pair.wait()
+                return (404 if post_id == 1 else 200), {}, b"image"
+            except BrokenBarrierError:
+                return 500, {}, b"expected two overlapping requests"
+            finally:
+                with lock:
+                    active -= 1
+
+        self.server.route = route
+        self.assertEqual(self.run_config(parallel_downloads=0)[0], 2)
+        self.assertEqual(self.server.requests, [])
+        status, output, error = self.run_config(parallel_downloads=2, limit=3)
+        self.assertEqual(status, 0, error)
+        self.assertEqual(peak, 2)
+        self.assertIn("downloaded=3 skipped=0 failed=1", output)
+        self.assertCountEqual([path for path, _ in self.server.requests], [
+            "/index.php", "/media/1.png", "/media/2.png", "/media/3.png", "/media/4.png",
+        ])
+        manifest = json.loads((self.output / "manifest.json").read_text())
+        self.assertEqual(set(manifest["posts"]), {"2", "3", "4"})
+        self.assertFalse(list(self.output.glob("*.part")))
+
+    def test_parallel_downloads_share_retry_after(self):
+        second_started = Event()
+        cooldown_set = Event()
+        deadline = 0.0
+        third_started = 0.0
+        first_attempt = True
+        defer_requests = GelbooruClient._defer_requests
+
+        def observe_cooldown(client, retry_at):
+            nonlocal deadline
+            defer_requests(client, retry_at)
+            deadline = retry_at
+            cooldown_set.set()
+
+        def route(path, _query):
+            nonlocal first_attempt, third_started
+            if path == "/index.php":
+                return self.page(1, 2, 3)
+            if path == "/media/1.png" and first_attempt:
+                first_attempt = False
+                if not second_started.wait(3):
+                    return 500, {}, b"expected the second request to overlap"
+                return 429, {"Retry-After": "1"}, b"rate limited"
+            if path == "/media/2.png":
+                second_started.set()
+                if not cooldown_set.wait(3):
+                    return 500, {}, b"expected a cooldown before completing this request"
+            if path == "/media/3.png":
+                third_started = monotonic()
+            return 200, {}, b"image"
+
+        self.server.route = route
+        with patch.object(GelbooruClient, "_defer_requests", observe_cooldown):
+            status, output, error = self.run_config(parallel_downloads=2, limit=3, retries=1)
+        self.assertEqual(status, 0, error)
+        self.assertIn("downloaded=3 skipped=0 failed=0", output)
+        self.assertTrue(cooldown_set.is_set())
+        self.assertGreaterEqual(third_started, deadline)
 
 
 if __name__ == "__main__":

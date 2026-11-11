@@ -1,6 +1,5 @@
 """Save downloaded files, metadata, and completion records."""
 
-from collections.abc import Callable
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -93,32 +92,31 @@ class DownloadStore:
         except FileNotFoundError:
             return False
 
-    def save(
-        self,
-        post_id: int,
-        extension: str,
-        metadata: dict[str, object],
-        download_media: Callable[[Path], tuple[int, str]],
-    ) -> None:
+    def prepare(self, post_id: int, extension: str) -> Path:
         key = str(post_id)
         if key in self._posts:
             # Remove stale completion before publishing any replacement files.
             del self._posts[key]
             _write_json(self._manifest_path, self._manifest)
+        return self._directory / f".{post_id}{extension}.part"
 
+    def commit(
+        self,
+        post_id: int,
+        extension: str,
+        metadata: dict[str, object],
+        temporary: Path,
+        size: int,
+        digest: str,
+    ) -> None:
         filename = f"{post_id}{extension}"
         metadata_name = f"{post_id}.json"
-        temporary = self._directory / f".{filename}.part"
-        try:
-            size, digest = download_media(temporary)
-            temporary.replace(self._directory / filename)
-            _write_json(self._directory / metadata_name, {
-                **metadata, "id": post_id, "query_tags": self._tags, "fetched_at": _utc_now(),
-            })
-        finally:
-            temporary.unlink(missing_ok=True)
+        temporary.replace(self._directory / filename)
+        _write_json(self._directory / metadata_name, {
+            **metadata, "id": post_id, "query_tags": self._tags, "fetched_at": _utc_now(),
+        })
 
-        self._posts[key] = {
+        self._posts[str(post_id)] = {
             "file": filename, "metadata": metadata_name, "size": size,
             "sha256": digest, "completed_at": _utc_now(),
         }

@@ -1,5 +1,7 @@
 """Gelbooru post queries and original media transfers."""
 
+from collections.abc import Callable
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -9,6 +11,7 @@ import json
 import math
 from pathlib import Path
 import re
+from threading import Condition, local
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import SplitResult, parse_qsl, urlencode
@@ -77,7 +80,40 @@ class GelbooruClient:
         self._delay = delay
         self._retries = retries
         self._next_request = 0.0
-        self._opener = build_opener(_NoRedirect())
+        self._request_gate = Condition()
+        self._stop_error: tuple[type[Exception], tuple] | None = None
+        self._thread = local()
+
+    def stop(self, error: Exception | None = None) -> None:
+        with self._request_gate:
+            if self._stop_error is None:
+                error = error if error is not None else CancelledError()
+                self._stop_error = (type(error), error.args)
+            self._request_gate.notify_all()
+
+    def _raise_if_stopped(self) -> None:
+        if self._stop_error is not None:
+            error_type, args = self._stop_error
+            raise error_type(*args) from None
+
+    def check_running(self) -> None:
+        with self._request_gate:
+            self._raise_if_stopped()
+
+    def _wait_for_request(self, retry_at: float) -> None:
+        with self._request_gate:
+            while True:
+                self._raise_if_stopped()
+                now = time.monotonic()
+                wait = max(self._next_request, retry_at) - now
+                if wait <= 0:
+                    self._next_request = now + self._delay
+                    return
+                self._request_gate.wait(timeout=min(wait, 60))
+
+    def _defer_requests(self, retry_at: float) -> None:
+        with self._request_gate:
+            self._next_request = max(self._next_request, retry_at)
 
     def fetch_page(self, tags: list[str], pid: int) -> Page:
         params = {
@@ -97,20 +133,24 @@ class GelbooruClient:
             _media_url(url)
         except ValueError:
             raise DownloadError("post has no valid original file URL") from None
-        return self._fetch(url, lambda response: _stream_media(response, part_path))
+        try:
+            return self._fetch(url, lambda response: _stream_media(response, part_path, self.check_running))
+        except OSError as error:
+            self.stop(error)
+            raise
 
     def _fetch(self, url, read, *, api=False):
         label = "API request" if api else "media download"
         request = Request(url, headers={"User-Agent": "gelbooru_downloader/1.0"})
+        if not hasattr(self._thread, "opener"):
+            self._thread.opener = build_opener(_NoRedirect())
+        retry_at = 0.0
         for attempt in range(self._retries + 1):
-            wait = self._next_request - time.monotonic()
-            while wait > 0:
-                time.sleep(min(wait, 60))
-                wait = self._next_request - time.monotonic()
-            self._next_request = time.monotonic() + self._delay
+            self._wait_for_request(retry_at)
             wait = None
+            rate_limited = False
             try:
-                with self._opener.open(request, timeout=60) as response:
+                with self._thread.opener.open(request, timeout=60) as response:
                     return read(response)
             except HTTPError as error:
                 code = error.code
@@ -120,15 +160,20 @@ class GelbooruClient:
                     raise DownloadError("API access denied. Check user_id and api_key in config.json.") from None
                 if code != 429 and not 500 <= code <= 599:
                     raise DownloadError(f"{label} returned HTTP {code}") from None
-                if code == 429 and attempt == self._retries:
-                    raise RateLimited(f"{label} still rate limited (HTTP 429)") from None
+                rate_limited = code == 429
+                if rate_limited and attempt == self._retries:
+                    error = RateLimited(f"{label} still rate limited (HTTP 429)")
+                    self.stop(error)
+                    raise error from None
                 failure = f"{label} returned HTTP {code}"
             except (URLError, TimeoutError, ConnectionError, HTTPException, IncompleteTransfer):
                 failure = f"{label} failed or returned an incomplete response"
             if attempt == self._retries:
                 raise DownloadError(failure) from None
             backoff = wait if wait is not None else min(2 ** min(attempt, 6), 60)
-            self._next_request = max(self._next_request, time.monotonic() + backoff)
+            retry_at = time.monotonic() + backoff
+            if rate_limited:
+                self._defer_requests(retry_at)
 
 
 def _read_page(response: HTTPResponse, pid: int) -> tuple[list[object], int | None]:
@@ -177,14 +222,20 @@ def _normalize_post(raw: object) -> Post:
     return Post(post_id, url, extension, metadata)
 
 
-def _stream_media(response: HTTPResponse, temporary: Path) -> tuple[int, str]:
+def _stream_media(
+    response: HTTPResponse, temporary: Path, check_running: Callable[[], None],
+) -> tuple[int, str]:
     if response.status != 200 or response.headers.get_content_type() in {"text/html", "application/json"}:
         raise DownloadError("media endpoint did not return an original file")
     expected = unsigned_int(response.headers.get("Content-Length"))
     size = 0
     digest = hashlib.sha256()
     with temporary.open("wb") as output:
-        while chunk := response.read(1024 * 1024):
+        while True:
+            check_running()
+            chunk = response.read1(1024 * 1024)
+            if not chunk:
+                break
             output.write(chunk)
             size += len(chunk)
             digest.update(chunk)
