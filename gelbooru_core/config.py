@@ -58,9 +58,9 @@ class Config:
             )
         ):
             raise ConfigError("tags must contain one or two nonempty single tags")
-        limit = data.get("limit")
-        if "limit" in data and (type(limit) is not int or limit < 1):
-            raise ConfigError("limit must be a positive integer when specified")
+        limit = data.get("limit", 0)
+        if type(limit) is not int or limit < 0:
+            raise ConfigError("limit must be a nonnegative integer")
         parallel_downloads = data.get("parallel_downloads", 1)
         if type(parallel_downloads) is not int or parallel_downloads < 1:
             raise ConfigError("parallel_downloads must be a positive integer")
@@ -90,6 +90,6 @@ class Config:
             credentials = {"user_id": str(user_id), "api_key": api_key}
 
         return cls(
-            tags, limit, parallel_downloads, path.parent / root, float(delay), retries,
+            tags, limit or None, parallel_downloads, path.parent / root, float(delay), retries,
             base_url.rstrip("/"), credentials,
         )

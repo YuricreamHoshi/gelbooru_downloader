@@ -76,7 +76,7 @@ class DownloaderTest(unittest.TestCase):
             return 200, {}, b"original"
 
         self.server.route = route
-        self.assertEqual(self.run_config(limit=0)[0], 2)
+        self.assertEqual(self.run_config(limit=-1)[0], 2)
         self.assertEqual(self.run_config(limt=1)[0], 2)
         self.assertEqual(self.server.requests, [])
         self.assertEqual(self.run_config(limit=1)[0], 0)
@@ -90,12 +90,16 @@ class DownloaderTest(unittest.TestCase):
                          ["/index.php", "/index.php", "/media/2.png"])
         self.server.requests.clear()
 
-        status, output, error = self.run_config()
+        status, output, error = self.run_config(limit=0)
         self.assertEqual(status, 0, error)
         self.assertIn("3/3 downloaded=1 skipped=2 failed=0", output)
         self.assertEqual([query["pid"] for path, query in self.server.requests if path == "/index.php"],
                          [["0"], ["1"], ["2"]])
         self.assertTrue((self.output / "3.png").is_file())
+
+        status, output, error = self.run_config()
+        self.assertEqual(status, 0, error)
+        self.assertIn("3/3 downloaded=0 skipped=3 failed=0", output)
 
     def test_partial_transfer_and_recovery(self):
         body = b"complete image"
