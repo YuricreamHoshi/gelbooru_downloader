@@ -15,10 +15,14 @@ from threading import Condition, local
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import SplitResult, parse_qsl, urlencode
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, build_opener
 
 from . import config
 from ._validation import http_url, unsigned_int
+from .transport import (
+    ConnectionPool, PooledHTTPHandler, PooledHTTPSHandler, PreparedProxyHandler,
+    ProxyPolicy, RequestStage, StageReporter, TransportRequest,
+)
 
 
 PAGE_SIZE = 100
@@ -82,7 +86,13 @@ class GelbooruClient:
         self._next_request = 0.0
         self._request_gate = Condition()
         self._stop_error: tuple[type[Exception], tuple] | None = None
+        self._proxy = ProxyPolicy(self._request_gate, self._raise_if_stopped)
+        self._connections = ConnectionPool()
         self._thread = local()
+
+    def close(self) -> None:
+        """Close connections after all request threads have finished."""
+        self._connections.close()
 
     def stop(self, error: Exception | None = None) -> None:
         with self._request_gate:
@@ -115,14 +125,16 @@ class GelbooruClient:
         with self._request_gate:
             self._next_request = max(self._next_request, retry_at)
 
-    def fetch_page(self, tags: list[str], pid: int) -> Page:
+    def fetch_page(self, tags: list[str], pid: int, *, on_stage: StageReporter | None = None) -> Page:
         params = {
             "page": "dapi", "s": "post", "q": "index", "json": 1,
             "tags": " ".join(tags), "limit": PAGE_SIZE, "pid": pid,
             **self._credentials,
         }
         url = f"{self._base_url}/index.php?{urlencode(params)}"
-        raw_posts, total = self._fetch(url, lambda response: _read_page(response, pid), api=True)
+        raw_posts, total = self._fetch(
+            url, lambda response, report: _read_page(response, pid, report), api=True, on_stage=on_stage,
+        )
         posts = [_normalize_post(raw) for raw in raw_posts]
         identity = [post.id or raw for post, raw in zip(posts, raw_posts)]
         fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).digest()
@@ -135,6 +147,7 @@ class GelbooruClient:
         *,
         on_start: Callable[[int | None], None] | None = None,
         on_bytes: Callable[[int], None] | None = None,
+        on_stage: StageReporter | None = None,
     ) -> tuple[int, str]:
         try:
             target = _media_url(url)
@@ -154,31 +167,52 @@ class GelbooruClient:
         try:
             return self._fetch(
                 url,
-                lambda response: _stream_media(
-                    response, part_path, self.check_running, on_start, on_bytes,
+                lambda response, report: _stream_media(
+                    response, part_path, self.check_running, on_start, on_bytes, report,
                 ),
                 referer=referer,
+                on_stage=on_stage,
             )
         except OSError as error:
             self.stop(error)
             raise
 
-    def _fetch(self, url, read, *, api=False, referer: str | None = None):
+    def _fetch(
+        self, url, read, *, api=False, referer: str | None = None, on_stage: StageReporter | None = None,
+    ):
         label = "API request" if api else "media download"
         headers = {"User-Agent": "gelbooru_downloader/1.0"}
         if referer is not None:
             headers["Referer"] = referer
-        request = Request(url, headers=headers)
         if not hasattr(self._thread, "opener"):
-            self._thread.opener = build_opener(_NoRedirect())
+            self._thread.opener = build_opener(
+                PreparedProxyHandler(), _NoRedirect(),
+                PooledHTTPHandler(self._connections), PooledHTTPSHandler(self._connections),
+            )
         retry_at = 0.0
         for attempt in range(self._retries + 1):
-            self._wait_for_request(retry_at)
             wait = None
             rate_limited = False
             try:
-                with self._thread.opener.open(request, timeout=60) as response:
-                    return read(response)
+                request = TransportRequest(url, headers, on_stage, attempt + 1)
+                while True:
+                    request.report("proxy")
+                    self._proxy.prepare(request)
+                    request.report("backoff" if retry_at > time.monotonic() else "queued")
+                    self._wait_for_request(retry_at)
+                    if self._proxy.is_current(request):
+                        break
+                reusable = False
+                try:
+                    with self._thread.opener.open(request, timeout=60) as response:
+                        result = read(response, request.report)
+                        self.check_running()
+                        consumed = self._connections.body_consumed(response)
+                    reusable = consumed
+                    return result
+                finally:
+                    if not reusable:
+                        self._connections.discard()
             except HTTPError as error:
                 code = error.code
                 wait = _retry_after(error.headers.get("Retry-After"))
@@ -203,9 +237,14 @@ class GelbooruClient:
                 self._defer_requests(retry_at)
 
 
-def _read_page(response: HTTPResponse, pid: int) -> tuple[list[object], int | None]:
+def _read_page(
+    response: HTTPResponse, pid: int, report: Callable[[RequestStage], None],
+) -> tuple[list[object], int | None]:
+    report("receiving")
     try:
         payload = json.load(response)
+    except OSError as error:
+        raise URLError(error) from None
     except (UnicodeError, ValueError, RecursionError):
         raise DownloadError("API returned invalid JSON") from None
     if payload == []:
@@ -253,10 +292,12 @@ def _stream_media(
     response: HTTPResponse, temporary: Path, check_running: Callable[[], None],
     on_start: Callable[[int | None], None] | None,
     on_bytes: Callable[[int], None] | None,
+    report: Callable[[RequestStage], None],
 ) -> tuple[int, str]:
     if response.status != 200 or response.headers.get_content_type() in {"text/html", "application/json"}:
         raise DownloadError("media endpoint did not return an original file")
     expected = unsigned_int(response.headers.get("Content-Length"))
+    report("receiving")
     if on_start is not None:
         on_start(expected)
     size = 0
@@ -264,7 +305,10 @@ def _stream_media(
     with temporary.open("wb") as output:
         while True:
             check_running()
-            chunk = response.read1(1024 * 1024)
+            try:
+                chunk = response.read1(1024 * 1024)
+            except OSError as error:
+                raise URLError(error) from None
             if not chunk:
                 break
             if on_bytes is not None:

@@ -13,6 +13,7 @@ from typing import Literal
 
 from .client import DownloadError, GelbooruClient, Post, RateLimited
 from .storage import DownloadStore
+from .transport import RequestStage
 
 
 ProgressPhase = Literal["start", "post", "page", "empty", "tick", "idle"]
@@ -25,6 +26,8 @@ class TransferProgress:
     started_at: float
     attempt: int = 1
     received_bytes: int = 0
+    stage: RequestStage = "receiving"
+    is_api: bool = False
 
 
 ProgressReporter = Callable[
@@ -48,12 +51,21 @@ def run(
     received_bytes = 0
     active: dict[int, TransferProgress] = {}
     progress_lock = Lock()
+    api_progress: TransferProgress | None = None
 
-    def start_transfer(post_id: int, filename: str, total_bytes: int | None) -> None:
+    def update_stage(post_id: int, filename: str, stage: RequestStage, attempt: int) -> None:
         with progress_lock:
             previous = active.get(post_id)
-            attempt = 1 if previous is None else previous.attempt + 1
-            active[post_id] = TransferProgress(filename, total_bytes, monotonic(), attempt)
+            if previous is None or previous.attempt != attempt:
+                active[post_id] = TransferProgress(filename, None, monotonic(), attempt, stage=stage)
+            else:
+                previous.stage = stage
+
+    def start_transfer(post_id: int, total_bytes: int | None) -> None:
+        with progress_lock:
+            transfer = active[post_id]
+            transfer.total_bytes = total_bytes
+            transfer.started_at = monotonic()
 
     def record_bytes(post_id: int, size: int) -> None:
         nonlocal received_bytes
@@ -65,7 +77,16 @@ def run(
         with progress_lock:
             byte_count = received_bytes
             transfers = tuple(replace(transfer) for transfer in active.values())
+        if api_progress is not None:
+            transfers = (api_progress, *transfers)
         on_progress(counts.copy(), total, phase, byte_count, transfers)
+
+    def update_api_stage(pid: int, stage: RequestStage, attempt: int) -> None:
+        nonlocal api_progress
+        api_progress = TransferProgress(
+            f"API page {pid + 1}", None, monotonic(), attempt, stage=stage, is_api=True,
+        )
+        report("tick")
 
     def candidates(posts: list[Post]) -> Iterator[tuple[int, Post]]:
         for post in posts:
@@ -89,7 +110,8 @@ def run(
     parts: set[Path] = set()
     try:
         for pid in count():
-            page = client.fetch_page(tags, pid)
+            page = client.fetch_page(tags, pid, on_stage=partial(update_api_stage, pid))
+            api_progress = None
             if pid == 0:
                 total = page.total
             if not page.posts:
@@ -118,8 +140,9 @@ def run(
                     parts.add(part)
                     future = executor.submit(
                         client.download_media, post.file_url, part,
-                        on_start=partial(start_transfer, post_id, f"{post_id}{post.extension}"),
+                        on_start=partial(start_transfer, post_id),
                         on_bytes=partial(record_bytes, post_id),
+                        on_stage=partial(update_stage, post_id, f"{post_id}{post.extension}"),
                     )
                     pending[future] = post_id, post, part
                     future.add_done_callback(completed.put)
@@ -164,6 +187,7 @@ def run(
         raise
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
+        client.close()
         for part in parts:
             try:
                 part.unlink(missing_ok=True)
