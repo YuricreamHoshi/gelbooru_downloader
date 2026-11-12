@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from email.message import Message
 from hashlib import sha256
@@ -19,6 +19,7 @@ import gelbooru_downloader as app
 from gelbooru_core import config as app_config
 from gelbooru_core.client import DownloadError, GelbooruClient
 from gelbooru_core import transport
+from gelbooru_core.ranges import RangeTransfer
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -249,6 +250,167 @@ class DownloaderTest(unittest.TestCase):
         self.assertEqual((self.output / entry["file"]).read_bytes(), body)
         self.assertEqual((entry["size"], entry["sha256"]), (len(body), sha256(body).hexdigest()))
         self.assertEqual((metadata["id"], metadata["tags"], metadata["width"]), (7, "landscape", 64))
+
+    def test_large_media_splits_and_handles_range_responses(self):
+        size = 6 * 1024 * 1024
+        data = (bytes(range(251)) * (size // 251 + 1))[:size]
+        digest = sha256(data).hexdigest()
+        self.assertEqual(self.run_config(split_large_files="true")[0], 2)
+
+        for case in ("date", "priority", "retry", "prefix-retry", "ignored", "invalid", "wrong-validator", "unsatisfiable",
+                     "changed", "rate-limit", "serial", "weak-validator", "cancel"):
+            with self.subTest(case=case):
+                self.assert_range_case(case, data, digest)
+
+    def assert_range_case(self, case, data, digest):
+        release_prefix = Event()
+        release_cancel = Event()
+        tail_received = Event()
+        seen = []
+        ranges = []
+        full_requests = 0
+        piece = 32 * 1024
+        size = len(data)
+        modified = "Sat, 01 Jan 2000 00:00:00 GMT"
+        validator = "Last-Modified" if case == "date" else "ETag"
+        value = modified if case == "date" else 'W/"old"' if case == "weak-validator" else '"original"'
+        serial = case in ("serial", "weak-validator")
+        self.server.route = (
+            lambda _path, _query: self.page(1, 2, 3) if case == "priority" else self.page(1, total=1)
+        )
+
+        class RangeHandler(Handler):
+            protocol_version = "HTTP/1.1"
+
+            def handle(self):
+                try:
+                    super().handle()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+
+            def send_media(self, status, length, **headers):
+                self.send_response(status)
+                self.send_header("Content-Length", str(length))
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.end_headers()
+
+            def do_GET(self):
+                nonlocal full_requests
+                if self.path.startswith("/index.php"):
+                    body = json.dumps(self.server.route(self.path, {})[2]).encode()
+                    self.send_media(200, len(body))
+                    self.wfile.write(body)
+                    return
+                header = self.headers.get("Range")
+                seen.append((self.path, header))
+                try:
+                    if self.path != "/media/1.png":
+                        self.send_media(200, 1)
+                        self.wfile.write(b"x")
+                    elif header is None:
+                        full_requests += 1
+                        self.send_media(200, size, **{validator: value})
+                        self.wfile.write(data[:piece])
+                        if full_requests == 1 and not serial:
+                            release_prefix.wait(5)
+                        if case == "prefix-retry" and full_requests == 1:
+                            self.close_connection = True
+                            return
+                        if case == "cancel":
+                            release_cancel.wait(5)
+                        self.wfile.write(data[piece:])
+                    else:
+                        self.serve_range(header)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+
+            def serve_range(self, header):
+                start, end = map(int, header.removeprefix("bytes=").split("-"))
+                ranges.append((start, end, self.headers.get("If-Range")))
+                if case == "ignored":
+                    self.send_media(200, size)
+                elif case in ("unsatisfiable", "rate-limit") or (case == "changed" and len(ranges) > 1):
+                    self.send_media(429 if case == "rate-limit" else 416, 0)
+                else:
+                    total = size + 1 if case == "invalid" else size
+                    reply_value = '"replacement"' if case == "wrong-validator" else value
+                    self.send_media(206, end - start + 1, **{
+                        validator: reply_value, "Content-Range": f"bytes {start}-{end}/{total}",
+                    })
+                    if case in ("retry", "changed") and len(ranges) == 1:
+                        self.wfile.write(data[start:start + piece])
+                        self.close_connection = True
+                    elif case == "cancel":
+                        self.wfile.write(data[start:start + piece])
+                        release_cancel.wait(5)
+                        self.close_connection = True
+                    elif case not in ("invalid", "wrong-validator"):
+                        self.wfile.write(data[start:end + 1])
+                if case in ("ignored", "invalid", "wrong-validator", "unsatisfiable", "rate-limit"):
+                    release_prefix.set()
+
+        download_tail = RangeTransfer.download_tail
+
+        def observe_tail(transfer, *args, on_bytes):
+            def received(count):
+                on_bytes(count)
+                tail_received.set()
+                release_prefix.set()
+
+            return download_tail(transfer, *args, on_bytes=received)
+
+        class CancelProgress:
+            def __call__(self, *_args):
+                if tail_received.is_set():
+                    release_cancel.set()
+                    raise KeyboardInterrupt()
+
+            def finish(self):
+                release_cancel.set()
+
+        settings = {
+            "output_root": case,
+            "limit": 3 if case == "priority" else 1,
+            "parallel_downloads": 1 if case == "serial" else 2,
+            "retries": 1 if case in ("retry", "prefix-retry", "changed") else 0,
+            "split_large_files": True,
+        }
+        with (
+            patch.object(self.server, "RequestHandlerClass", RangeHandler),
+            patch.object(RangeTransfer, "download_tail", observe_tail),
+            patch.object(app, "TerminalProgress", lambda _: CancelProgress()) if case == "cancel" else nullcontext(),
+        ):
+            status, output, error = self.run_config(**settings)
+
+        directory = self.root / case / "landscape"
+        manifest = json.loads((directory / "manifest.json").read_text())["posts"]
+        self.assertFalse(list(directory.glob("*.part")))
+        if case in ("rate-limit", "cancel"):
+            self.assertEqual(status, 1 if case == "rate-limit" else 130, error)
+            self.assertEqual(manifest, {})
+            self.assertEqual(len(ranges), 1)
+            return
+        self.assertEqual(status, 0, error)
+        self.assertIn("failed=0", output)
+        self.assertEqual(set(manifest), {"1", "2", "3"} if case == "priority" else {"1"})
+        self.assertEqual((directory / "1.png").read_bytes(), data)
+        self.assertEqual(manifest["1"]["sha256"], digest)
+        self.assertEqual(full_requests, 2 if case == "changed" else 1)
+        if serial:
+            self.assertEqual(ranges, [])
+        else:
+            self.assertEqual(len(ranges), 2 if case in ("retry", "prefix-retry", "changed") else 1)
+            start, end, if_range = ranges[0]
+            self.assertGreater(start, 0)
+            self.assertEqual((end, if_range), (size - 1, value))
+            if case in ("retry", "changed"):
+                self.assertEqual(ranges[1], (start + piece, end, value))
+            if case == "prefix-retry":
+                self.assertEqual(ranges[1], (piece, start - 1, value))
+        if case == "priority":
+            self.assertEqual({path for path, _ in seen[:3]}, {f"/media/{n}.png" for n in (1, 2, 3)})
+            self.assertIsNotNone(seen[-1][1])
 
     def test_credentials_and_rate_limit(self):
         key = "dummy+key&="

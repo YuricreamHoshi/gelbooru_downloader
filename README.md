@@ -33,11 +33,12 @@ python gelbooru_downloader.py
 | `tags` | 必填 | 包含一到两个字符串的数组，如 `["landscape"]` 或 `["landscape", "rating:general"]`。每个元素是一个不含空白的 Gelbooru 标签。 |
 | `exclude` | `[]` | 要排除的 Gelbooru 标签或搜索元标签，如 `["comic", "animated"]`。每项填写一个不含空白的查询词，由程序添加前导 `-`。匹配任一排除项的帖子会从搜索结果中去掉。 |
 | `limit` | `0`（不限量） | 非负整数。设为 `0` 或省略时不限量。正整数（如 `20`）表示本次最多成功新增的帖子数，跳过和失败的帖子不占名额。 |
-| `parallel_downloads` | `1` | 正整数。`1` 表示串行，`4` 表示每页最多同时下载四个帖子。 |
+| `parallel_downloads` | `1` | 正整数，表示下载 worker 总数。`1` 表示串行。 |
 | `output_root` | `"downloads"` | 非空路径字符串，如 `"downloads"` 或 `"D:/Gelbooru"`。相对路径以配置文件所在目录为基准。 |
 | `delay` | `1.0` | 大于等于零的有限数字，如 `0.5`。单位为秒，所有线程共享此请求间隔。`0` 表示不额外设置请求间隔。 |
 | `retries` | `3` | 大于等于零的整数，如 `2`。`0` 表示每个请求只尝试一次。 |
 | `media_connection` | `"reuse"` | 媒体请求的 HTTP 连接策略。`"reuse"` 复用同一线程中可用的连接，`"fresh"` 每次新建连接，`"close"` 每次新建并发送 `Connection: close`。 |
+| `split_large_files` | `false` | 设为 `true` 后，当前页的待下载文件优先获得 worker。若还有空闲 worker，支持范围请求的文件可使用第二个 worker。文件须至少 4 MiB，且剩余至少 2 MiB。两个 worker 共用总并行预算，仍按一个文件计数。 |
 | `base_url` | `"https://gelbooru.com"` | HTTP 或 HTTPS 服务基础地址，如 `"http://127.0.0.1:8000"`。地址里不填账号、查询参数或片段。 |
 | `user_id` | 未设置 | Gelbooru 账号 ID。可以用正整数 `123456`，也可以用最多 20 位的数字字符串 `"123456"`。 |
 | `api_key` | 未设置 | Gelbooru API 密钥，填为带双引号的非空字符串。 |
@@ -54,6 +55,7 @@ python gelbooru_downloader.py
   "delay": 1.0,
   "retries": 3,
   "media_connection": "reuse",
+  "split_large_files": false,
   "base_url": "https://gelbooru.com",
   "user_id": 123456,
   "api_key": "REPLACE_WITH_YOUR_API_KEY"

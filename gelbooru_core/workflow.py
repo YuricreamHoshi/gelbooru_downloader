@@ -11,7 +11,8 @@ from threading import Lock
 from time import monotonic
 from typing import Literal
 
-from .client import DownloadError, GelbooruClient, Post, RateLimited
+from .client import DownloadError, GelbooruClient, Post, RangeRejected, RateLimited
+from .ranges import ByteRange, PieceCancelled, RangeTransfer
 from .storage import DownloadStore
 from .transport import RequestStage
 
@@ -35,6 +36,17 @@ ProgressReporter = Callable[
 ]
 
 
+@dataclass
+class _FileDownload:
+    post: Post
+    part: Path
+    transfer: RangeTransfer | None
+    workers: int = 0
+    result: tuple[int, str] | None = None
+    error: DownloadError | None = None
+    fallback: bool = False
+
+
 def run(
     client: GelbooruClient,
     store: DownloadStore,
@@ -43,6 +55,7 @@ def run(
     limit: int | None,
     parallel_downloads: int,
     on_progress: ProgressReporter,
+    split_large_files: bool = False,
 ) -> dict[str, int]:
     counts = {"downloaded": 0, "skipped": 0, "failed": 0}
     seen_posts: set[int] = set()
@@ -64,6 +77,22 @@ def run(
     def start_transfer(post_id: int, total_bytes: int | None) -> None:
         with progress_lock:
             transfer = active[post_id]
+            transfer.total_bytes = total_bytes
+            transfer.started_at = monotonic()
+
+    def update_range_stage(post_id: int, filename: str, stage: RequestStage, _attempt: int) -> None:
+        with progress_lock:
+            if post_id not in active:
+                active[post_id] = TransferProgress(filename, None, monotonic(), stage=stage)
+            else:
+                active[post_id].stage = stage
+
+    def start_range_transfer(post_id: int, total_bytes: int | None) -> None:
+        with progress_lock:
+            transfer = active[post_id]
+            if transfer.received_bytes:
+                transfer.attempt += 1
+                transfer.received_bytes = 0
             transfer.total_bytes = total_bytes
             transfer.started_at = monotonic()
 
@@ -105,9 +134,41 @@ def run(
             report("post")
 
     executor = ThreadPoolExecutor(max_workers=parallel_downloads)
-    pending: dict[Future[tuple[int, str]], tuple[int, Post, Path]] = {}
-    completed: Queue[Future[tuple[int, str]]] = Queue()
+    pending: dict[Future[tuple[int, str] | None], tuple[int, bool]] = {}
+    completed: Queue[Future[tuple[int, str] | None]] = Queue()
+    files: dict[int, _FileDownload] = {}
     parts: set[Path] = set()
+    allow_split = split_large_files and parallel_downloads > 1
+
+    def submit(post_id: int, proposal: ByteRange | None = None) -> None:
+        job = files[post_id]
+        on_bytes = partial(record_bytes, post_id)
+        filename = f"{post_id}{job.post.extension}"
+        if proposal is not None:
+            assert job.transfer is not None
+            future = executor.submit(
+                job.transfer.download_tail, client, job.post.file_url, proposal, on_bytes=on_bytes,
+            )
+        elif job.transfer is not None:
+            future = executor.submit(
+                job.transfer.download_primary, client, job.post.file_url,
+                on_start=partial(start_range_transfer, post_id),
+                on_bytes=on_bytes, on_stage=partial(update_range_stage, post_id, filename),
+            )
+        else:
+            future = executor.submit(
+                client.download_media, job.post.file_url, job.part,
+                on_start=partial(start_transfer, post_id),
+                on_bytes=on_bytes, on_stage=partial(update_stage, post_id, filename),
+            )
+        job.workers += 1
+        pending[future] = post_id, proposal is not None
+        future.add_done_callback(completed.put)
+
+    def discard(path: Path) -> None:
+        path.unlink(missing_ok=True)
+        parts.remove(path)
+
     try:
         for pid in count():
             page = client.fetch_page(tags, pid, on_stage=partial(update_api_stage, pid))
@@ -126,11 +187,10 @@ def run(
             posts = candidates(page.posts)
             while True:
                 client.check_running()
-                # Every outstanding transfer reserves one possible success.
-                slots = parallel_downloads
-                if limit is not None:
-                    slots = min(slots, limit - counts["downloaded"])
-                while len(pending) < slots:
+                # Reserve one success per file, independently of its worker count.
+                while len(pending) < parallel_downloads and (
+                    limit is None or counts["downloaded"] + len(files) < limit
+                ):
                     candidate = next(posts, None)
                     if candidate is None:
                         break
@@ -138,14 +198,24 @@ def run(
                     post_id, post = candidate
                     part = store.prepare(post_id, post.extension)
                     parts.add(part)
-                    future = executor.submit(
-                        client.download_media, post.file_url, part,
-                        on_start=partial(start_transfer, post_id),
-                        on_bytes=partial(record_bytes, post_id),
-                        on_stage=partial(update_stage, post_id, f"{post_id}{post.extension}"),
+                    transfer = RangeTransfer(part) if allow_split else None
+                    if transfer is not None:
+                        parts.add(transfer.tail)
+                    files[post_id] = _FileDownload(post, part, transfer)
+                    submit(post_id)
+
+                if allow_split and len(pending) < parallel_downloads:
+                    eligible = sorted(
+                        ((job.transfer.remaining(), post_id, job.transfer)
+                         for post_id, job in files.items() if job.transfer is not None),
+                        key=lambda entry: entry[0], reverse=True,
                     )
-                    pending[future] = post_id, post, part
-                    future.add_done_callback(completed.put)
+                    for _, post_id, transfer in eligible:
+                        if len(pending) >= parallel_downloads:
+                            break
+                        proposal = transfer.reserve_tail()
+                        if proposal is not None:
+                            submit(post_id, proposal)
 
                 if not pending:
                     break
@@ -156,26 +226,67 @@ def run(
                     report("tick")
                     continue
                 client.check_running()
-                post_id, post, part = pending.pop(future)
+                post_id, is_tail = pending.pop(future)
+                job = files[post_id]
+                job.workers -= 1
+                try:
+                    result = future.result()
+                except RateLimited:
+                    raise
+                except PieceCancelled:
+                    pass
+                except DownloadError as error:
+                    transfer = job.transfer
+                    # A failed proposal leaves the original response in control of the file.
+                    if not (is_tail and transfer is not None and not transfer.split):
+                        if job.error is None and not job.fallback:
+                            if isinstance(error, RangeRejected) and transfer is not None and transfer.split:
+                                job.fallback = True
+                            else:
+                                job.error = error
+                            if transfer is not None:
+                                transfer.cancel()
+                else:
+                    if not is_tail:
+                        job.result = result
+                if job.workers:
+                    continue
+
                 with progress_lock:
                     finished = active.pop(post_id, None)
                 if finished is not None:
                     report("tick")
-                try:
-                    size, digest = future.result()
-                except RateLimited:
-                    raise
-                except DownloadError as error:
-                    part.unlink(missing_ok=True)
-                    store.record_failure(post_id, str(error))
+                if job.fallback:
+                    assert job.transfer is not None
+                    discard(job.transfer.tail)
+                    job.part.unlink(missing_ok=True)
+                    job.transfer = None
+                    job.fallback = False
+                    job.result = None
+                    submit(post_id)
+                    continue
+                if job.error is None and job.transfer is not None and job.transfer.split:
+                    try:
+                        job.result = job.transfer.assemble(client)
+                    except DownloadError as error:
+                        job.error = error
+                if job.transfer is not None:
+                    discard(job.transfer.tail)
+                if job.error is not None or job.result is None:
+                    discard(job.part)
+                    reason = str(job.error) if job.error is not None else "media transfer did not finish"
+                    store.record_failure(post_id, reason)
                     counts["failed"] += 1
                 else:
+                    size, digest = job.result
+                    post = job.post
                     store.commit(
                         post_id, post.extension, {**post.metadata, "file_url": post.file_url},
-                        part, size, digest,
+                        job.part, size, digest,
                     )
                     counts["downloaded"] += 1
-                parts.remove(part)
+                    parts.remove(job.part)
+                del files[post_id]
                 report("post")
 
             report("page")

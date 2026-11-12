@@ -41,6 +41,10 @@ class IncompleteTransfer(DownloadError):
     pass
 
 
+class RangeRejected(DownloadError):
+    pass
+
+
 @dataclass(frozen=True)
 class Post:
     id: int | None
@@ -114,16 +118,18 @@ class GelbooruClient:
         with self._request_gate:
             self._raise_if_stopped()
 
-    def _wait_for_request(self, retry_at: float) -> None:
+    def _wait_for_request(self, retry_at: float, check_transfer: Callable[[], None] | None = None) -> None:
         with self._request_gate:
             while True:
                 self._raise_if_stopped()
+                if check_transfer is not None:
+                    check_transfer()
                 now = time.monotonic()
                 wait = max(self._next_request, retry_at) - now
                 if wait <= 0:
                     self._next_request = now + self._delay
                     return
-                self._request_gate.wait(timeout=min(wait, 60))
+                self._request_gate.wait(timeout=min(wait, 0.2 if check_transfer is not None else 60))
 
     def _defer_requests(self, retry_at: float) -> None:
         with self._request_gate:
@@ -153,6 +159,19 @@ class GelbooruClient:
         on_bytes: Callable[[int], None] | None = None,
         on_stage: StageReporter | None = None,
     ) -> tuple[int, str]:
+        return self.fetch_media(
+            url,
+            lambda response, report: _stream_media(
+                response, part_path, self.check_running, on_start, on_bytes, report,
+            ),
+            on_stage=on_stage,
+        )
+
+    def fetch_media(
+        self, url: str | None, read, *, on_stage: StageReporter | None = None,
+        request_headers: Callable[[], dict[str, str]] | None = None,
+        check_transfer: Callable[[], None] | None = None,
+    ):
         try:
             target = _media_url(url)
         except ValueError:
@@ -170,12 +189,8 @@ class GelbooruClient:
             referer = f"{config.OFFICIAL_BASE_URL}/"
         try:
             return self._fetch(
-                url,
-                lambda response, report: _stream_media(
-                    response, part_path, self.check_running, on_start, on_bytes, report,
-                ),
-                referer=referer,
-                on_stage=on_stage,
+                url, read, referer=referer, on_stage=on_stage,
+                request_headers=request_headers, check_transfer=check_transfer,
             )
         except OSError as error:
             self.stop(error)
@@ -183,6 +198,8 @@ class GelbooruClient:
 
     def _fetch(
         self, url, read, *, api=False, referer: str | None = None, on_stage: StageReporter | None = None,
+        request_headers: Callable[[], dict[str, str]] | None = None,
+        check_transfer: Callable[[], None] | None = None,
     ):
         label = "API request" if api else "media download"
         headers = {"User-Agent": "gelbooru_downloader/1.0"}
@@ -203,12 +220,20 @@ class GelbooruClient:
             try:
                 request = TransportRequest(url, headers, on_stage, attempt + 1)
                 while True:
+                    if check_transfer is not None:
+                        check_transfer()
                     request.report("proxy")
                     self._proxy.prepare(request)
                     request.report("backoff" if retry_at > time.monotonic() else "queued")
-                    self._wait_for_request(retry_at)
+                    if check_transfer is None:
+                        self._wait_for_request(retry_at)
+                    else:
+                        self._wait_for_request(retry_at, check_transfer)
                     if self._proxy.is_current(request):
                         break
+                if request_headers is not None:
+                    for name, value in request_headers().items():
+                        request.add_header(name, value)
                 reusable = False
                 try:
                     if not keep_alive:
@@ -226,6 +251,8 @@ class GelbooruClient:
                 code = error.code
                 wait = _retry_after(error.headers.get("Retry-After"))
                 error.close()
+                if code == 416 and request.has_header("Range"):
+                    raise RangeRejected("media byte range rejected (HTTP 416)") from None
                 if api and code in (401, 403):
                     raise DownloadError("API access denied. Check user_id and api_key in config.json.") from None
                 if code != 429 and not 500 <= code <= 599:
@@ -303,9 +330,7 @@ def _stream_media(
     on_bytes: Callable[[int], None] | None,
     report: Callable[[RequestStage], None],
 ) -> tuple[int, str]:
-    if response.status != 200 or response.headers.get_content_type() in {"text/html", "application/json"}:
-        raise DownloadError("media endpoint did not return an original file")
-    expected = unsigned_int(response.headers.get("Content-Length"))
+    expected = media_length(response)
     report("receiving")
     if on_start is not None:
         on_start(expected)
@@ -314,10 +339,7 @@ def _stream_media(
     with temporary.open("wb") as output:
         while True:
             check_running()
-            try:
-                chunk = response.read1(1024 * 1024)
-            except OSError as error:
-                raise URLError(error) from None
+            chunk = read_media_chunk(response, 1024 * 1024)
             if not chunk:
                 break
             if on_bytes is not None:
@@ -328,3 +350,16 @@ def _stream_media(
     if not size or (expected is not None and size != expected):
         raise IncompleteTransfer("empty or incomplete media file")
     return size, digest.hexdigest()
+
+
+def media_length(response: HTTPResponse) -> int | None:
+    if response.status != 200 or response.headers.get_content_type() in {"text/html", "application/json"}:
+        raise DownloadError("media endpoint did not return an original file")
+    return unsigned_int(response.headers.get("Content-Length"))
+
+
+def read_media_chunk(response: HTTPResponse, size: int) -> bytes:
+    try:
+        return response.read1(size)
+    except OSError as error:
+        raise URLError(error) from None

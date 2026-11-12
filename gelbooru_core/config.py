@@ -40,6 +40,7 @@ class Config:
     credentials: dict[str, str] = field(repr=False)
     exclude: list[str] = field(default_factory=list)
     media_connection: MediaConnection = "reuse"
+    split_large_files: bool = False
 
     @classmethod
     def load(cls, path: Path) -> Config:
@@ -55,7 +56,7 @@ class Config:
             raise ConfigError("config file must contain a JSON object")
         fields = {
             "tags", "exclude", "limit", "parallel_downloads", "output_root", "delay",
-            "retries", "base_url", "user_id", "api_key", "media_connection",
+            "retries", "base_url", "user_id", "api_key", "media_connection", "split_large_files",
         }
         if data.keys() - fields:
             raise ConfigError("unknown config field. Allowed fields: " + ", ".join(sorted(fields)))
@@ -90,6 +91,9 @@ class Config:
         media_connection = data.get("media_connection", "reuse")
         if media_connection not in ("reuse", "fresh", "close"):
             raise ConfigError("media_connection must be reuse, fresh, or close")
+        split_large_files = data.get("split_large_files", False)
+        if type(split_large_files) is not bool:
+            raise ConfigError("split_large_files must be a boolean")
         base_url = data.get("base_url", OFFICIAL_BASE_URL)
         try:
             base = http_url(base_url)
@@ -109,4 +113,5 @@ class Config:
         return cls(
             tags, limit or None, parallel_downloads, path.parent / root, float(delay), retries,
             base_url.rstrip("/"), credentials, exclude=exclude, media_connection=media_connection,
+            split_large_files=split_large_files,
         )

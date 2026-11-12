@@ -37,6 +37,7 @@ def main(argv: list[str] | None = None) -> int:
             counts = run(
                 client, store, tags=search_tags, limit=config.limit,
                 parallel_downloads=config.parallel_downloads, on_progress=progress,
+                split_large_files=config.split_large_files,
             )
         finally:
             progress.finish()
