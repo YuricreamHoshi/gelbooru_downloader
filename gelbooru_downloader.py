@@ -26,6 +26,7 @@ def main(argv: list[str] | None = None) -> int:
         client = GelbooruClient(
             base_url=config.base_url, credentials=config.credentials,
             delay=config.delay, retries=config.retries,
+            media_connection=config.media_connection,
         )
         store = DownloadStore(
             output_root=config.output_root, tags=config.tags, base_url=config.base_url,

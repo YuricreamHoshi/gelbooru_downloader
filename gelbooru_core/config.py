@@ -7,11 +7,13 @@ import json
 from pathlib import Path
 import re
 import sys
+from typing import Literal
 
 from ._validation import http_url, unsigned_int
 
 
 OFFICIAL_BASE_URL = "https://gelbooru.com"
+MediaConnection = Literal["reuse", "fresh", "close"]
 
 
 class ConfigError(ValueError):
@@ -37,6 +39,7 @@ class Config:
     base_url: str
     credentials: dict[str, str] = field(repr=False)
     exclude: list[str] = field(default_factory=list)
+    media_connection: MediaConnection = "reuse"
 
     @classmethod
     def load(cls, path: Path) -> Config:
@@ -52,7 +55,7 @@ class Config:
             raise ConfigError("config file must contain a JSON object")
         fields = {
             "tags", "exclude", "limit", "parallel_downloads", "output_root", "delay",
-            "retries", "base_url", "user_id", "api_key",
+            "retries", "base_url", "user_id", "api_key", "media_connection",
         }
         if data.keys() - fields:
             raise ConfigError("unknown config field. Allowed fields: " + ", ".join(sorted(fields)))
@@ -84,6 +87,9 @@ class Config:
         retries = data.get("retries", 3)
         if type(retries) is not int or retries < 0:
             raise ConfigError("retries must be a nonnegative integer")
+        media_connection = data.get("media_connection", "reuse")
+        if media_connection not in ("reuse", "fresh", "close"):
+            raise ConfigError("media_connection must be reuse, fresh, or close")
         base_url = data.get("base_url", OFFICIAL_BASE_URL)
         try:
             base = http_url(base_url)
@@ -102,5 +108,5 @@ class Config:
 
         return cls(
             tags, limit or None, parallel_downloads, path.parent / root, float(delay), retries,
-            base_url.rstrip("/"), credentials, exclude=exclude,
+            base_url.rstrip("/"), credentials, exclude=exclude, media_connection=media_connection,
         )

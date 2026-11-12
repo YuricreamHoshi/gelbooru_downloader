@@ -490,6 +490,51 @@ class DownloaderTest(unittest.TestCase):
             ("/image", urlsplit(self.url).netloc, None),
         ])
 
+    def test_media_connection_config_controls_only_media_connections(self):
+        requests = []
+        make_page = self.page
+
+        class PersistentHandler(Handler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                url = urlsplit(self.path)
+                connection = self.headers.get("Connection")
+                requests.append((url.path, self.client_address, connection))
+                if url.path == "/index.php":
+                    page = int(parse_qs(url.query)["pid"][0])
+                    body = json.dumps(make_page(page + 1, total=2)[2]).encode()
+                else:
+                    body = b"image"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with patch.object(self.server, "RequestHandlerClass", PersistentHandler):
+            for value in (None, "unknown", [], 1):
+                with self.subTest(invalid=value):
+                    status, _, error = self.run_config(media_connection=value)
+                    self.assertEqual(status, 2)
+                    self.assertIn("media_connection", error)
+            self.assertEqual(requests, [])
+
+            for mode in ("default", "reuse", "fresh", "close"):
+                with self.subTest(mode=mode):
+                    requests.clear()
+                    setting = {} if mode == "default" else {"media_connection": mode}
+                    status, output, error = self.run_config(limit=2, output_root=mode, **setting)
+                    self.assertEqual(status, 0, error)
+                    self.assertIn("Finished: downloaded=2 skipped=0 failed=0", output)
+                    api = [(address, header) for path, address, header in requests if path == "/index.php"]
+                    media = [(address, header) for path, address, header in requests if path != "/index.php"]
+                    self.assertEqual(len(api), 2)
+                    self.assertEqual(api[0], api[1])
+                    self.assertIsNone(api[0][1])
+                    self.assertEqual(len(media), 2)
+                    self.assertEqual(len({address for address, _ in media}), 2 if mode in ("fresh", "close") else 1)
+                    self.assertEqual({header for _, header in media}, {"close"} if mode == "close" else {None})
+
     def test_stale_keep_alive_uses_normal_retry_budget(self):
         class ClosingHandler(Handler):
             protocol_version = "HTTP/1.1"
@@ -595,7 +640,9 @@ class DownloaderTest(unittest.TestCase):
 
         self.server.route = route
         with patch.object(GelbooruClient, "_defer_requests", observe_cooldown):
-            status, output, error = self.run_config(parallel_downloads=2, limit=3, retries=1)
+            status, output, error = self.run_config(
+                parallel_downloads=2, limit=3, retries=1, media_connection="close",
+            )
         self.assertEqual(status, 0, error)
         self.assertIn("downloaded=3 skipped=0 failed=0", output)
         self.assertTrue(cooldown_set.is_set())

@@ -37,6 +37,7 @@ python gelbooru_downloader.py
 | `output_root` | `"downloads"` | 非空路径字符串，如 `"downloads"` 或 `"D:/Gelbooru"`。相对路径以配置文件所在目录为基准。 |
 | `delay` | `1.0` | 大于等于零的有限数字，如 `0.5`。单位为秒，所有线程共享此请求间隔。`0` 表示不额外设置请求间隔。 |
 | `retries` | `3` | 大于等于零的整数，如 `2`。`0` 表示每个请求只尝试一次。 |
+| `media_connection` | `"reuse"` | 媒体请求的 HTTP 连接策略。`"reuse"` 复用同一线程中可用的连接，`"fresh"` 每次新建连接，`"close"` 每次新建并发送 `Connection: close`。 |
 | `base_url` | `"https://gelbooru.com"` | HTTP 或 HTTPS 服务基础地址，如 `"http://127.0.0.1:8000"`。地址里不填账号、查询参数或片段。 |
 | `user_id` | 未设置 | Gelbooru 账号 ID。可以用正整数 `123456`，也可以用最多 20 位的数字字符串 `"123456"`。 |
 | `api_key` | 未设置 | Gelbooru API 密钥，填为带双引号的非空字符串。 |
@@ -52,6 +53,7 @@ python gelbooru_downloader.py
   "output_root": "downloads",
   "delay": 1.0,
   "retries": 3,
+  "media_connection": "reuse",
   "base_url": "https://gelbooru.com",
   "user_id": 123456,
   "api_key": "REPLACE_WITH_YOUR_API_KEY"

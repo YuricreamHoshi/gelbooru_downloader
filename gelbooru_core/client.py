@@ -78,11 +78,15 @@ def _retry_after(value: str | None) -> float | None:
 
 
 class GelbooruClient:
-    def __init__(self, *, base_url: str, credentials: dict[str, str], delay: float, retries: int):
+    def __init__(
+        self, *, base_url: str, credentials: dict[str, str], delay: float, retries: int,
+        media_connection: config.MediaConnection = "reuse",
+    ):
         self._base_url = base_url
         self._credentials = credentials.copy() if base_url == config.OFFICIAL_BASE_URL else {}
         self._delay = delay
         self._retries = retries
+        self._media_connection = media_connection
         self._next_request = 0.0
         self._request_gate = Condition()
         self._stop_error: tuple[type[Exception], tuple] | None = None
@@ -184,6 +188,9 @@ class GelbooruClient:
         headers = {"User-Agent": "gelbooru_downloader/1.0"}
         if referer is not None:
             headers["Referer"] = referer
+        keep_alive = api or self._media_connection == "reuse"
+        if not api and self._media_connection == "close":
+            headers["Connection"] = "close"
         if not hasattr(self._thread, "opener"):
             self._thread.opener = build_opener(
                 PreparedProxyHandler(), _NoRedirect(),
@@ -204,10 +211,12 @@ class GelbooruClient:
                         break
                 reusable = False
                 try:
+                    if not keep_alive:
+                        self._connections.discard()
                     with self._thread.opener.open(request, timeout=60) as response:
                         result = read(response, request.report)
                         self.check_running()
-                        consumed = self._connections.body_consumed(response)
+                        consumed = keep_alive and self._connections.body_consumed(response)
                     reusable = consumed
                     return result
                 finally:
