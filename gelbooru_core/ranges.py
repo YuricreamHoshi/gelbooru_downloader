@@ -9,6 +9,7 @@ from http.client import HTTPResponse
 from pathlib import Path
 import re
 from threading import Lock
+from time import monotonic
 
 from ._validation import unsigned_int
 from .client import (
@@ -21,6 +22,10 @@ from .transport import StageReporter
 _READ_SIZE = 1024 * 1024
 _MIN_FILE = 4 * _READ_SIZE
 _MIN_REMAINING = 2 * _READ_SIZE
+_OBSERVATION_S = 2
+_MIN_REMAINING_S = 8
+_BUCKETS_PER_SECOND = 5
+_WINDOW_BUCKETS = 25
 
 
 class PieceCancelled(Exception):
@@ -111,6 +116,10 @@ class RangeTransfer:
         self._cancelled = False
         self._written = 0
         self._split: int | None = None
+        self._response_at: float | None = None
+        self._buckets: dict[int, int] = {}
+        self._diagnostics: list[dict] | None = None
+        self._last_eligibility: str | None = None
 
     @property
     def split(self) -> bool:
@@ -130,13 +139,68 @@ class RangeTransfer:
         with self._lock:
             return self._remaining()
 
+    def _window(self, now: float) -> tuple[int, float, int]:
+        assert self._response_at is not None
+        elapsed = now - self._response_at
+        current = int(elapsed * _BUCKETS_PER_SECOND)
+        first = max(0, current - _WINDOW_BUCKETS + 1)
+        for index in tuple(self._buckets):
+            if index < first:
+                del self._buckets[index]
+        return current, elapsed - first / _BUCKETS_PER_SECOND, sum(self._buckets.values())
+
+    def _record(self, event: str, now: float, **fields) -> None:
+        if self._diagnostics is not None:
+            self._diagnostics.append({"event": event, "at": now, **fields})
+
+    def _ineligible(self, now: float, proposal: ByteRange | None = None) -> str | None:
+        if self._cancelled:
+            reason = "cancelled"
+        elif proposal is not None and self._proposal is not proposal:
+            reason = "source_changed"
+        elif self._primary_finished or (proposal is not None and self._written > proposal.start):
+            reason = "primary_passed_or_finished"
+        elif self._source is None or self._response_at is None:
+            reason = "representation_ineligible"
+        else:
+            _, window_s, window_bytes = self._window(now)
+            observed_s = now - self._response_at
+            remaining = self._source.size - self._written
+            estimate = remaining * window_s / window_bytes if window_bytes else None
+            if remaining < _MIN_REMAINING:
+                reason = "remaining_too_small"
+            elif observed_s < _OBSERVATION_S:
+                reason = "observing"
+            elif estimate is not None and estimate < _MIN_REMAINING_S:
+                reason = "finishing_soon"
+            else:
+                reason = None
+            self._record_eligibility(
+                reason, now, observed_s=observed_s, window_s=window_s, window_bytes=window_bytes,
+                remaining=remaining, estimate_s=estimate, estimate_state="finite" if window_bytes else "zero_rate",
+            )
+            return reason
+        self._record_eligibility(reason, now)
+        return reason
+
+    def _record_eligibility(self, reason: str | None, now: float, **fields) -> None:
+        status = reason or "eligible"
+        if status != self._last_eligibility:
+            self._last_eligibility = status
+            self._record("eligibility", now, reason=reason, **fields)
+
     def reserve_tail(self) -> ByteRange | None:
         with self._lock:
-            remaining = self._remaining()
-            if remaining < _MIN_REMAINING or self._source is None:
+            if self._tail_reserved:
                 return None
+            now = monotonic()
+            if self._ineligible(now) is not None:
+                return None
+            assert self._source is not None
+            remaining = self._source.size - self._written
             self._tail_reserved = True
             self._proposal = ByteRange(self._written + remaining // 2, self._source.size, self._source)
+            self._record("proposed", now, start=self._proposal.start, stop=self._proposal.stop)
             return self._proposal
 
     def _check(self) -> None:
@@ -145,11 +209,19 @@ class RangeTransfer:
                 raise PieceCancelled()
 
     def _check_proposal(self, proposal: ByteRange) -> None:
-        if self._cancelled or (
-            self._split is None
-            and (self._proposal is not proposal or self._primary_finished or self._written > proposal.start)
-        ):
+        now = monotonic()
+        reason = "cancelled" if self._cancelled else None
+        if self._split is None:
+            reason = self._ineligible(now, proposal)
+        if reason is not None:
+            self._record("abandoned", now, reason=reason)
             raise PieceCancelled()
+
+    def _reset_observation(self) -> None:
+        self._source = self._proposal = None
+        self._response_at = None
+        self._buckets.clear()
+        self._last_eligibility = None
 
     def download_primary(
         self, client: GelbooruClient, url: str | None, *,
@@ -168,20 +240,22 @@ class RangeTransfer:
                     return requested.headers()
                 # A fresh 200 attempt supersedes any provisional range from the old response.
                 requested = None
-                self._source = self._proposal = None
+                self._reset_observation()
                 self._written = 0
                 digest = hashlib.sha256()
                 return {"Accept-Encoding": "identity"}
 
-        def receive(response, report):
+        def receive_body(response, report):
             if requested is None:
                 total = media_length(response)
+                arrived_at = monotonic()
                 source = _Representation.from_response(response, total)
                 if source is None:
                     return _stream_media(response, self.part, client.check_running, on_start, on_bytes, report)
                 on_start(total)
                 with self._lock:
                     self._source = source
+                    self._response_at = arrived_at
             else:
                 requested.validate(response)
                 total = requested.stop
@@ -203,6 +277,9 @@ class RangeTransfer:
                             chunk = chunk[:self._split - self._written]
                         output.write(chunk)
                         self._written += len(chunk)
+                        if chunk and self._split is None:
+                            index, _, _ = self._window(monotonic())
+                            self._buckets[index] = self._buckets.get(index, 0) + len(chunk)
                     digest.update(chunk)
                     if chunk:
                         on_bytes(len(chunk))
@@ -212,6 +289,15 @@ class RangeTransfer:
             if not size or (stop is not None and size != stop):
                 raise IncompleteTransfer("incomplete media prefix")
             return size, digest.hexdigest()
+
+        def receive(response, report):
+            try:
+                return receive_body(response, report)
+            except BaseException:
+                with self._lock:
+                    if self._split is None:
+                        self._reset_observation()
+                raise
 
         try:
             return client.fetch_media(
@@ -243,7 +329,9 @@ class RangeTransfer:
             requested.validate(response)
             with self._lock:
                 self._check_proposal(proposal)
-                self._split = proposal.start
+                if self._split is None:
+                    self._split = proposal.start
+                    self._record("confirmed", monotonic(), start=proposal.start)
             report("receiving")
             length = proposal.stop - proposal.start
             with self.tail.open("ab" if written else "wb") as output:
@@ -258,6 +346,8 @@ class RangeTransfer:
                     on_bytes(len(chunk))
 
         client.fetch_media(url, receive, request_headers=headers, check_transfer=check)
+        with self._lock:
+            self._record("tail_completed", monotonic(), bytes=written)
 
     def assemble(self, client: GelbooruClient) -> tuple[int, str]:
         with self._lock:

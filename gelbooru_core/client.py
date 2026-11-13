@@ -104,6 +104,7 @@ class GelbooruClient:
         self._waiters: dict[int, _RequestWaiter] = {}
         self._request_sequence = count()
         self._gate_observer: Callable[[_RequestWaiter, float, str], None] | None = None
+        self._retry_observer: Callable[[str], None] | None = None
         self._stop_error: tuple[type[Exception], tuple] | None = None
         self._proxy = ProxyPolicy(Condition(), self.check_running)
         self._connections = ConnectionPool()
@@ -303,14 +304,18 @@ class GelbooruClient:
                     self.stop(error)
                     raise error from None
                 failure = f"{label} returned HTTP {code}"
-            except (URLError, TimeoutError, ConnectionError, HTTPException, IncompleteTransfer):
+                retry_reason = f"http_{code}"
+            except (URLError, TimeoutError, ConnectionError, HTTPException, IncompleteTransfer) as error:
                 failure = f"{label} failed or returned an incomplete response"
+                retry_reason = type(error).__name__
             if attempt == self._retries:
                 raise DownloadError(failure) from None
             backoff = wait if wait is not None else min(2 ** min(attempt, 6), 60)
             retry_at = time.monotonic() + backoff
             if rate_limited:
                 self._defer_requests(retry_at)
+            if self._retry_observer is not None:
+                self._retry_observer(retry_reason)
 
 
 def _read_page(

@@ -19,7 +19,7 @@ import gelbooru_downloader as app
 from gelbooru_core import config as app_config
 from gelbooru_core.client import DownloadError, GelbooruClient
 from gelbooru_core import transport
-from gelbooru_core.ranges import RangeTransfer
+from gelbooru_core.ranges import PieceCancelled, RangeTransfer, _Representation
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -379,6 +379,8 @@ class DownloaderTest(unittest.TestCase):
         with (
             patch.object(self.server, "RequestHandlerClass", RangeHandler),
             patch.object(RangeTransfer, "download_tail", observe_tail),
+            patch("gelbooru_core.ranges._OBSERVATION_S", 0),
+            patch("gelbooru_core.ranges._MIN_REMAINING_S", 0),
             patch.object(app, "TerminalProgress", lambda _: CancelProgress()) if case == "cancel" else nullcontext(),
         ):
             status, output, error = self.run_config(**settings)
@@ -411,6 +413,53 @@ class DownloaderTest(unittest.TestCase):
         if case == "priority":
             self.assertEqual({path for path, _ in seen[:3]}, {f"/media/{n}.png" for n in (1, 2, 3)})
             self.assertIsNotNone(seen[-1][1])
+
+    def test_range_observation_window_and_proposal_cancellation(self):
+        size = 8 * 1024 * 1024
+        transfer = RangeTransfer(self.root / "image.part")
+        transfer._source = _Representation(size, "ETag", '"fixture"')
+        transfer._response_at = 0.0
+        now = [1.99]
+        with patch("gelbooru_core.ranges.monotonic", side_effect=lambda: now[0]):
+            self.assertIsNone(transfer.reserve_tail())
+            now[0] = 2
+            transfer._written = size // 2
+            transfer._buckets[0] = transfer._written
+            self.assertIsNone(transfer.reserve_tail())  # Fast while the initial burst is in the window.
+            now[0] = 5
+            proposal = transfer.reserve_tail()
+            self.assertIsNotNone(proposal)  # The old burst has expired, leaving a zero rate.
+            self.assertEqual(transfer._buckets, {})
+            transfer._written += 2 * 1024 * 1024
+            transfer._buckets[25] = 2 * 1024 * 1024
+            with self.assertRaises(PieceCancelled):
+                transfer._check_proposal(proposal)
+            transfer._split = proposal.start
+            transfer._written = proposal.start
+            transfer._primary_finished = True
+            transfer._check_proposal(proposal)  # Once confirmed, only overall cancellation applies.
+            transfer.cancel()
+            with self.assertRaises(PieceCancelled):
+                transfer._check_proposal(proposal)
+
+    def test_range_exact_estimate_and_retry_reset(self):
+        size = 5 * 1024 * 1024
+        transfer = RangeTransfer(self.root / "image.part")
+        transfer._source = _Representation(size, "ETag", '"fixture"')
+        transfer._response_at = 0.0
+        transfer._written = size // 5
+        transfer._buckets[9] = size // 5
+        with patch("gelbooru_core.ranges.monotonic", return_value=2):
+            proposal = transfer.reserve_tail()  # Four MiB left at 0.5 MiB/s.
+            self.assertIsNotNone(proposal)
+            transfer._reset_observation()
+            self.assertEqual(transfer._buckets, {})
+            self.assertIsNone(transfer._response_at)
+            with self.assertRaises(PieceCancelled):
+                transfer._check_proposal(proposal)
+            transfer._source = proposal.source
+            transfer._response_at = 0.0
+            self.assertIsNone(transfer.reserve_tail())
 
     def test_credentials_and_rate_limit(self):
         key = "dummy+key&="
