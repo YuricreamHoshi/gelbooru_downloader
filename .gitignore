@@ -3,5 +3,6 @@
 __pycache__/
 
 # Keep developer documentation under docs/development/.
+/AGENTS.md
 /DESIGN.md
 /docs/development/

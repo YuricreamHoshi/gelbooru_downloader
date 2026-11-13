@@ -1,4 +1,5 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from email.message import Message
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,7 +17,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import gelbooru_downloader as app
 from gelbooru_core import config as app_config
+from gelbooru_core import transport
 from gelbooru_core.client import DownloadError, GelbooruClient
+from gelbooru_core.ranges import PieceCancelled, RangeTransfer, _Representation
 from gelbooru_core.storage import DownloadStore
 
 
@@ -50,6 +53,10 @@ class DownloaderTest(unittest.TestCase):
         cls.addClassCleanup(server.shutdown)
 
     def setUp(self):
+        self.discover_proxies = transport._proxy_settings
+        self.enterContext(patch.object(
+            transport, "_proxy_settings", return_value=transport._ProxySettings("environment", {}),
+        ))
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.config = self.root / "config.json"
         self.output = self.root / "files" / "landscape"
@@ -194,6 +201,7 @@ class DownloaderTest(unittest.TestCase):
         )
 
     def test_terminal_updates_active_files_and_erases_completed_rows(self):
+        waiting_for_headers = Event()
         both_rates = Event()
         first_erased = Event()
         second_updated = Event()
@@ -218,6 +226,8 @@ class DownloaderTest(unittest.TestCase):
                 frames.append(rows)
                 first = next((row for row in rows if row.startswith("1.png ")), "")
                 second = next((row for row in rows if row.startswith(f"{second_name} ")), "")
+                if "Waiting for headers" in first:
+                    waiting_for_headers.set()
                 first_details = " ".join(first.split())
                 second_details = " ".join(second.split())
                 if first and second and "downloaded=0" in rows[0]:
@@ -238,6 +248,8 @@ class DownloaderTest(unittest.TestCase):
                 if self.path not in ("/media/1.png", f"/media/{second_name}"):
                     return super().do_GET()
                 first = self.path == "/media/1.png"
+                if first:
+                    waiting_for_headers.wait(3)
                 self.send_response(200)
                 if first:
                     self.send_header("Content-Length", str(2 * len(chunk)))
@@ -259,11 +271,17 @@ class DownloaderTest(unittest.TestCase):
             status, output, error = self.run_config(stdout=TerminalOutput(), limit=2, parallel_downloads=2)
 
         self.assertEqual(status, 0, error)
+        self.assertTrue(waiting_for_headers.is_set(), output)
+        self.assertIn("API page 1  Proxy / DNS", output)
+        self.assertIn("API page 1  Connecting", output)
+        self.assertIn("API page 1  Waiting for headers", output)
         self.assertTrue(both_rates.is_set(), output)
         self.assertTrue(first_erased.is_set(), output)
         self.assertTrue(second_updated.is_set(), output)
         for frame in frames:
-            file_rows = [row for row in frame if row.startswith(("1.png ", f"{second_name} "))]
+            file_rows = [
+                row for row in frame if row.startswith(("1.png ", f"{second_name} ")) and "  [" in row
+            ]
             if len(file_rows) == 2:
                 first, second = file_rows
                 for marker in ("[", "]", " / "):
@@ -304,9 +322,245 @@ class DownloaderTest(unittest.TestCase):
         self.assertEqual((entry["size"], entry["sha256"]), (len(body), sha256(body).hexdigest()))
         self.assertEqual((metadata["id"], metadata["tags"], metadata["width"]), (7, "landscape", 64))
 
+    def test_large_media_splits_and_handles_range_responses(self):
+        size = 6 * 1024 * 1024
+        data = (bytes(range(251)) * (size // 251 + 1))[:size]
+        digest = sha256(data).hexdigest()
+        self.assertEqual(self.run_config(split_large_files="true")[0], 2)
+
+        for case in ("date", "by-id", "priority", "retry", "prefix-retry", "ignored", "invalid", "wrong-validator", "unsatisfiable",
+                     "changed", "rate-limit", "serial", "weak-validator", "cancel"):
+            with self.subTest(case=case):
+                self.assert_range_case(case, data, digest)
+
+    def assert_range_case(self, case, data, digest):
+        release_prefix = Event()
+        release_cancel = Event()
+        tail_received = Event()
+        seen = []
+        ranges = []
+        looked_up = []
+        primary_started = Event()
+        range_started = Event()
+        range_during_lookup = Event()
+        full_requests = 0
+        piece = 32 * 1024
+        size = len(data)
+        modified = "Sat, 01 Jan 2000 00:00:00 GMT"
+        validator = "Last-Modified" if case == "date" else "ETag"
+        value = modified if case == "date" else 'W/"old"' if case == "weak-validator" else '"original"'
+        serial = case in ("serial", "weak-validator")
+        self.server.route = (
+            lambda _path, _query: self.page(1, 2, 3) if case == "priority" else self.page(1, total=1)
+        )
+
+        class RangeHandler(Handler):
+            protocol_version = "HTTP/1.1"
+
+            def handle(self):
+                try:
+                    super().handle()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+
+            def send_media(self, status, length, **headers):
+                self.send_response(status)
+                self.send_header("Content-Length", str(length))
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.end_headers()
+
+            def do_GET(self):
+                nonlocal full_requests
+                if self.path.startswith("/index.php"):
+                    if case == "by-id":
+                        post_id = int(parse_qs(urlsplit(self.path).query)["id"][0])
+                        looked_up.append(post_id)
+                        if post_id == 9:
+                            self.send_media(404, 0)
+                            return
+                        if post_id == 2 and primary_started.wait(3) and range_started.wait(0.5):
+                            range_during_lookup.set()
+                        body = json.dumps(self.server.id_page(post_id)[2]).encode()
+                    else:
+                        body = json.dumps(self.server.route(self.path, {})[2]).encode()
+                    self.send_media(200, len(body))
+                    self.wfile.write(body)
+                    return
+                header = self.headers.get("Range")
+                seen.append((self.path, header))
+                try:
+                    if self.path != "/media/1.png":
+                        self.send_media(200, 1)
+                        self.wfile.write(b"x")
+                    elif header is None:
+                        full_requests += 1
+                        self.send_media(200, size, **{validator: value})
+                        self.wfile.write(data[:piece])
+                        primary_started.set()
+                        if full_requests == 1 and not serial:
+                            release_prefix.wait(5)
+                        if case == "prefix-retry" and full_requests == 1:
+                            self.close_connection = True
+                            return
+                        if case == "cancel":
+                            release_cancel.wait(5)
+                        self.wfile.write(data[piece:])
+                    else:
+                        range_started.set()
+                        self.serve_range(header)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+
+            def serve_range(self, header):
+                start, end = map(int, header.removeprefix("bytes=").split("-"))
+                ranges.append((start, end, self.headers.get("If-Range")))
+                if case == "ignored":
+                    self.send_media(200, size)
+                elif case in ("unsatisfiable", "rate-limit") or (case == "changed" and len(ranges) > 1):
+                    self.send_media(429 if case == "rate-limit" else 416, 0)
+                else:
+                    total = size + 1 if case == "invalid" else size
+                    reply_value = '"replacement"' if case == "wrong-validator" else value
+                    self.send_media(206, end - start + 1, **{
+                        validator: reply_value, "Content-Range": f"bytes {start}-{end}/{total}",
+                    })
+                    if case in ("retry", "changed") and len(ranges) == 1:
+                        self.wfile.write(data[start:start + piece])
+                        self.close_connection = True
+                    elif case == "cancel":
+                        self.wfile.write(data[start:start + piece])
+                        release_cancel.wait(5)
+                        self.close_connection = True
+                    elif case not in ("invalid", "wrong-validator"):
+                        self.wfile.write(data[start:end + 1])
+                if case in ("ignored", "invalid", "wrong-validator", "unsatisfiable", "rate-limit"):
+                    release_prefix.set()
+
+        download_tail = RangeTransfer.download_tail
+
+        def observe_tail(transfer, *args, on_bytes):
+            def received(count):
+                on_bytes(count)
+                tail_received.set()
+                release_prefix.set()
+
+            return download_tail(transfer, *args, on_bytes=received)
+
+        class CancelProgress:
+            def __call__(self, *_args):
+                if tail_received.is_set():
+                    release_cancel.set()
+                    raise KeyboardInterrupt()
+
+            def finish(self):
+                release_cancel.set()
+
+        settings = {
+            "output_root": case,
+            "limit": 3 if case == "priority" else 1,
+            "parallel_downloads": 1 if case == "serial" else 2,
+            "retries": 1 if case in ("retry", "prefix-retry", "changed") else 0,
+            "split_large_files": True,
+        }
+        if case == "by-id":
+            settings.update(ids=[9, 1, 2, 3], limit=2)
+            self.server.id_page = lambda post_id: self.page(post_id, total=1)
+        with (
+            patch.object(self.server, "RequestHandlerClass", RangeHandler),
+            patch.object(RangeTransfer, "download_tail", observe_tail),
+            patch("gelbooru_core.ranges._OBSERVATION_S", 0),
+            patch("gelbooru_core.ranges._MIN_REMAINING_S", 0),
+            patch.object(app, "TerminalProgress", lambda _: CancelProgress()) if case == "cancel" else nullcontext(),
+        ):
+            status, output, error = self.run_config(**settings)
+
+        directory = self.root / case / ("by-id" if case == "by-id" else "landscape")
+        manifest = json.loads((directory / "manifest.json").read_text())["posts"]
+        self.assertFalse(list(directory.glob("*.part")))
+        if case in ("rate-limit", "cancel"):
+            self.assertEqual(status, 1 if case == "rate-limit" else 130, error)
+            self.assertEqual(manifest, {})
+            self.assertEqual(len(ranges), 1)
+            return
+        self.assertEqual(status, 0, error)
+        if case == "by-id":
+            self.assertCountEqual(looked_up, [9, 1, 2])
+            self.assertFalse(range_during_lookup.is_set())
+            self.assertIn("Finished: downloaded=2 skipped=0 failed=1", output)
+            self.assertEqual(json.loads((directory / "errors.jsonl").read_text())["post_id"], 9)
+            self.assertEqual(set(manifest), {"1", "2"})
+        else:
+            self.assertIn("failed=0", output)
+            self.assertEqual(set(manifest), {"1", "2", "3"} if case == "priority" else {"1"})
+        self.assertEqual((directory / "1.png").read_bytes(), data)
+        self.assertEqual(manifest["1"]["sha256"], digest)
+        self.assertEqual(full_requests, 2 if case == "changed" else 1)
+        if serial:
+            self.assertEqual(ranges, [])
+        else:
+            self.assertEqual(len(ranges), 2 if case in ("retry", "prefix-retry", "changed") else 1)
+            start, end, if_range = ranges[0]
+            self.assertGreater(start, 0)
+            self.assertEqual((end, if_range), (size - 1, value))
+            if case in ("retry", "changed"):
+                self.assertEqual(ranges[1], (start + piece, end, value))
+            if case == "prefix-retry":
+                self.assertEqual(ranges[1], (piece, start - 1, value))
+        if case == "priority":
+            self.assertEqual({path for path, _ in seen[:3]}, {f"/media/{n}.png" for n in (1, 2, 3)})
+            self.assertIsNotNone(seen[-1][1])
+
+    def test_range_observation_window_and_proposal_cancellation(self):
+        size = 8 * 1024 * 1024
+        transfer = RangeTransfer(self.root / "image.part")
+        transfer._source = _Representation(size, "ETag", '"fixture"')
+        transfer._response_at = 0.0
+        now = [1.99]
+        with patch("gelbooru_core.ranges.monotonic", side_effect=lambda: now[0]):
+            self.assertIsNone(transfer.reserve_tail())
+            now[0] = 2
+            transfer._written = size // 2
+            transfer._buckets[0] = transfer._written
+            self.assertIsNone(transfer.reserve_tail())  # Fast while the initial burst is in the window.
+            now[0] = 5
+            proposal = transfer.reserve_tail()
+            self.assertIsNotNone(proposal)  # The old burst has expired, leaving a zero rate.
+            self.assertEqual(transfer._buckets, {})
+            transfer._written += 2 * 1024 * 1024
+            transfer._buckets[25] = 2 * 1024 * 1024
+            with self.assertRaises(PieceCancelled):
+                transfer._check_proposal(proposal)
+            transfer._split = proposal.start
+            transfer._written = proposal.start
+            transfer._primary_finished = True
+            transfer._check_proposal(proposal)  # Once confirmed, only overall cancellation applies.
+            transfer.cancel()
+            with self.assertRaises(PieceCancelled):
+                transfer._check_proposal(proposal)
+
+    def test_range_exact_estimate_and_retry_reset(self):
+        size = 5 * 1024 * 1024
+        transfer = RangeTransfer(self.root / "image.part")
+        transfer._source = _Representation(size, "ETag", '"fixture"')
+        transfer._response_at = 0.0
+        transfer._written = size // 5
+        transfer._buckets[9] = size // 5
+        with patch("gelbooru_core.ranges.monotonic", return_value=2):
+            proposal = transfer.reserve_tail()  # Four MiB left at 0.5 MiB/s.
+            self.assertIsNotNone(proposal)
+            transfer._reset_observation()
+            self.assertEqual(transfer._buckets, {})
+            self.assertIsNone(transfer._response_at)
+            with self.assertRaises(PieceCancelled):
+                transfer._check_proposal(proposal)
+            transfer._source = proposal.source
+            transfer._response_at = 0.0
+            self.assertIsNone(transfer.reserve_tail())
+
     def test_credentials_and_rate_limit(self):
         key = "dummy+key&="
-        responses = iter((429, 200, 401, 200))
+        responses = iter((429, 200, 401, 200, 429))
 
         def route(path, _query):
             if path != "/index.php":
@@ -335,6 +589,11 @@ class DownloaderTest(unittest.TestCase):
         self.server.requests.clear()
         self.assertEqual(self.run_config(**settings, output_root="compatible")[0], 0)
         self.assertNotIn("api_key", self.server.requests[0][1])
+
+        status, output, error = self.run_config(**settings)
+        self.assertEqual(status, 1)
+        self.assertIn("still rate limited (HTTP 429)", error)
+        self.assertNotIn("Finished:", output)
         self.assertNotIn("user_id", self.server.requests[0][1])
 
     def test_media_referer_only_for_official_https_hosts(self):
@@ -356,6 +615,351 @@ class DownloaderTest(unittest.TestCase):
                     request = open_request.call_args.args[0]
                     self.assertEqual(request.get_header("Referer"), expected)
                     self.assertEqual(request.full_url, url)
+
+    def test_registry_proxy_cache_shares_lookup_and_refreshes(self):
+        client = GelbooruClient(base_url=self.url, credentials={}, delay=0, retries=0)
+        entered = Event()
+        release = Event()
+        settings = transport._ProxySettings("registry", {"https": "http://proxy:80"}, "old")
+        now = 0
+
+        def bypass(host):
+            if host == "example.test:443" and not release.is_set():
+                entered.set()
+                if not release.wait(3):
+                    raise AssertionError("lookup was not released")
+            return host != "example.test:443"
+
+        def prepare(host="example.test:443"):
+            request = transport.TransportRequest(f"https://{host}/", {})
+            client._proxy.prepare(request)
+            return request.proxy
+
+        with (
+            patch.object(transport, "_proxy_settings", side_effect=lambda: settings),
+            patch.object(transport, "monotonic", side_effect=lambda: now),
+            patch.object(transport.urllib_request, "proxy_bypass", side_effect=bypass) as lookup,
+            ThreadPoolExecutor(max_workers=4) as pool,
+        ):
+            futures = [pool.submit(prepare) for _ in range(4)]
+            self.assertTrue(entered.wait(3))
+            release.set()
+            self.assertTrue(all(task.result(3)[-1] == "proxy:80" for task in futures))
+            self.assertEqual(lookup.call_count, 1)
+            self.assertIsNone(prepare("example.test:444"))
+            self.assertIsNone(prepare("example.test:444"))
+            self.assertEqual(lookup.call_count, 2)
+            now = 301
+            self.assertEqual(prepare()[-1], "proxy:80")
+            settings = transport._ProxySettings("registry", {"https": "http://proxy:80"}, "new")
+            self.assertEqual(prepare()[-1], "proxy:80")
+            settings = transport._ProxySettings("registry", {"https": "http://other:80"}, "new")
+            self.assertEqual(prepare()[-1], "other:80")
+            self.assertEqual(lookup.call_count, 5)
+            with (
+                patch.object(transport, "_proxy_settings", wraps=self.discover_proxies),
+                patch.object(transport.urllib_request, "getproxies_environment", return_value={
+                    "https": "http://env:80", "no": "example.test:443",
+                }),
+            ):
+                self.assertIsNone(prepare())
+                self.assertEqual(prepare("example.test:444")[-1], "env:80")
+            self.assertEqual(lookup.call_count, 5)
+
+    def test_cancel_proxy_lookup_waiter(self):
+        client = GelbooruClient(base_url=self.url, credentials={}, delay=0, retries=0)
+        entered = Event()
+        waiting = Event()
+        release = Event()
+        settings = transport._ProxySettings("registry", {"http": "http://proxy:80"})
+
+        def bypass(_host):
+            entered.set()
+            if not release.wait(3):
+                raise AssertionError("lookup was not released")
+            return False
+
+        def prepare():
+            client._proxy.prepare(transport.TransportRequest(self.url, {}))
+
+        wait = client._proxy._gate.wait
+
+        def observed_wait(*args, **kwargs):
+            waiting.set()
+            return wait(*args, **kwargs)
+
+        with (
+            patch.object(transport, "_proxy_settings", return_value=settings),
+            patch.object(transport.urllib_request, "proxy_bypass", side_effect=bypass),
+            patch.object(client._proxy._gate, "wait", side_effect=observed_wait),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            first = pool.submit(prepare)
+            try:
+                self.assertTrue(entered.wait(3))
+                second = pool.submit(prepare)
+                self.assertTrue(waiting.wait(3))
+                client.stop()
+                with self.assertRaises(CancelledError):
+                    second.result(3)
+            finally:
+                release.set()
+            with self.assertRaises(CancelledError):
+                first.result(3)
+
+    def test_request_gate_admits_oldest_ready_waiter(self):
+        client = GelbooruClient(base_url=self.url, credentials={}, delay=1, retries=0)
+        now = [0.0]
+        waiting = [Event() for _ in range(4)]
+        events = []
+        wait = client._request_gate.wait
+        client._next_request = 1
+        client._gate_observer = lambda item, at, reason: events.append((item.sequence, at, reason))
+
+        def wait_once(timeout):
+            self.assertGreater(timeout, 0)
+            waiting[len(client._waiters) - 1].set()
+            return wait(2)
+
+        def advance(at):
+            with client._request_gate:
+                now[0] = at
+                client._request_gate.notify_all()
+
+        with (
+            patch("gelbooru_core.client.time", monotonic=lambda: now[0]),
+            patch.object(client._request_gate, "wait", side_effect=wait_once),
+            ThreadPoolExecutor(max_workers=4) as pool,
+        ):
+            try:
+                old = pool.submit(client._wait_for_request, 3)
+                self.assertTrue(waiting[0].wait(2))
+                first = pool.submit(client._wait_for_request, 0)
+                self.assertTrue(waiting[1].wait(2))
+                second = pool.submit(client._wait_for_request, 0)
+                self.assertTrue(waiting[2].wait(2))
+                advance(0.5)  # Spurious wake before the next admission.
+                advance(1)
+                first.result(2)
+                retry = pool.submit(client._wait_for_request, 0)
+                advance(2)
+                second.result(2)
+                advance(3)
+                old.result(2)
+                advance(4)
+                retry.result(2)
+                self.assertEqual(events, [(1, 1, "admitted"), (2, 2, "admitted"),
+                                          (0, 3, "admitted"), (3, 4, "admitted")])
+                self.assertEqual(client._waiters, {})
+            finally:
+                client.stop()
+
+    def test_request_gate_releases_cancelled_tickets(self):
+        client = GelbooruClient(base_url=self.url, credentials={}, delay=0, retries=0)
+        waiting = Event()
+        cancelled = Event()
+        wait = client._request_gate.wait
+
+        def check():
+            if cancelled.is_set():
+                raise RuntimeError("cancelled by callback")
+            waiting.set()
+
+        client._next_request = monotonic() + 60
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                tail = pool.submit(client._wait_for_request, 0, check)
+                self.assertTrue(waiting.wait(2))
+                cancelled.set()
+                with self.assertRaisesRegex(RuntimeError, "cancelled by callback"):
+                    tail.result(2)
+                self.assertEqual(client._waiters, {})
+                client._defer_requests(client._next_request + 1)
+                with patch.object(client._request_gate, "wait", side_effect=lambda timeout: (waiting.set(), wait(timeout))[1]):
+                    waiting.clear()
+                    blocked = pool.submit(client._wait_for_request, 0)
+                    self.assertTrue(waiting.wait(2))
+                    client.stop()
+                    with self.assertRaises(CancelledError):
+                        blocked.result(2)
+                self.assertEqual(client._waiters, {})
+            finally:
+                client.stop()
+        zero = GelbooruClient(base_url=self.url, credentials={}, delay=0, retries=0)
+        with patch.object(zero._request_gate, "wait", side_effect=AssertionError("unexpected wait")):
+            zero._wait_for_request(0)
+            zero._wait_for_request(0)
+
+    def test_reuses_tcp_connection_only_for_complete_responses_on_same_route(self):
+        connections = []
+        body = b"image"
+
+        class PersistentHandler(Handler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                connections.append((self.path, self.client_address))
+                redirect = self.path == "/redirect"
+                self.send_response(302 if redirect else 200)
+                if redirect:
+                    self.send_header("Location", "/unexpected")
+                    self.send_header("Content-Length", "0")
+                elif self.path == "/chunked":
+                    self.send_header("Transfer-Encoding", "chunked")
+                else:
+                    self.send_header("Content-Length", str(len(body)))
+                    if self.path == "/close":
+                        self.send_header("Connection", "close")
+                self.end_headers()
+                if redirect:
+                    return
+                if self.path == "/truncated":
+                    self.wfile.write(body[:2])
+                    self.close_connection = True
+                elif self.path == "/chunked":
+                    self.wfile.write(b"5\r\nimage\r\n0\r\n\r\n")
+                else:
+                    self.wfile.write(body)
+
+        client = GelbooruClient(base_url=self.url, credentials={}, delay=0, retries=0)
+        self.addCleanup(client.close)
+        part = self.root / "image.part"
+        stages = []
+
+        def fetch(path, base=None):
+            stages.clear()
+            return client.download_media(
+                (base or self.url) + path, part,
+                on_stage=lambda stage, attempt: stages.append((stage, attempt)),
+            )
+
+        with patch.object(self.server, "RequestHandlerClass", PersistentHandler):
+            self.assertEqual(fetch("/first"), (len(body), sha256(body).hexdigest()))
+            self.assertEqual(stages, [(stage, 1) for stage in (
+                "proxy", "queued", "connecting", "headers", "receiving",
+            )])
+            self.assertEqual(fetch("/chunked"), (len(body), sha256(body).hexdigest()))
+            self.assertNotIn(("connecting", 1), stages)
+            fetch("/close")
+            with self.assertRaisesRegex(DownloadError, "incomplete"):
+                fetch("/truncated")
+            with self.assertRaisesRegex(DownloadError, "HTTP 302"):
+                fetch("/redirect")
+            fetch("/after-redirect")
+            fetch("/other-origin", self.url.replace("127.0.0.1", "localhost"))
+
+        self.assertEqual([path for path, _ in connections], [
+            "/first", "/chunked", "/close", "/truncated", "/redirect", "/after-redirect", "/other-origin",
+        ])
+        self.assertEqual(len({address for _, address in connections[:3]}), 1)
+        self.assertEqual(len({address for _, address in connections}), 5)
+
+    def test_proxy_auth_and_bypass_follow_selected_route(self):
+        seen = []
+
+        class ProxyHandler(Handler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Host"), self.headers.get("Proxy-Authorization")))
+                self.send_response(200)
+                self.send_header("Content-Length", "5")
+                self.end_headers()
+                self.wfile.write(b"image")
+
+        proxy = self.url.replace("http://", "http://user:p%40ss@")
+        settings = transport._ProxySettings("environment", {"http": proxy, "no": "127.0.0.1"})
+        client = GelbooruClient(base_url=self.url, credentials={}, delay=0, retries=0)
+        self.addCleanup(client.close)
+        part = self.root / "image.part"
+        with (
+            patch.object(transport, "_proxy_settings", return_value=settings),
+            patch.object(self.server, "RequestHandlerClass", ProxyHandler),
+        ):
+            client.download_media("http://example.test/image", part)
+            client.download_media(f"{self.url}/image", part)
+        self.assertEqual(seen, [
+            ("http://example.test/image", "example.test", "Basic dXNlcjpwQHNz"),
+            ("/image", urlsplit(self.url).netloc, None),
+        ])
+
+    def test_media_connection_config_controls_only_media_connections(self):
+        requests = []
+        make_page = self.page
+
+        class PersistentHandler(Handler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                url = urlsplit(self.path)
+                connection = self.headers.get("Connection")
+                requests.append((url.path, self.client_address, connection))
+                if url.path == "/index.php":
+                    page = int(parse_qs(url.query)["pid"][0])
+                    body = json.dumps(make_page(page + 1, total=2)[2]).encode()
+                else:
+                    body = b"image"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with patch.object(self.server, "RequestHandlerClass", PersistentHandler):
+            for value in (None, "unknown", [], 1):
+                with self.subTest(invalid=value):
+                    status, _, error = self.run_config(media_connection=value)
+                    self.assertEqual(status, 2)
+                    self.assertIn("media_connection", error)
+            self.assertEqual(requests, [])
+
+            for mode in ("default", "reuse", "fresh", "close"):
+                with self.subTest(mode=mode):
+                    requests.clear()
+                    setting = {} if mode == "default" else {"media_connection": mode}
+                    status, output, error = self.run_config(limit=2, output_root=mode, **setting)
+                    self.assertEqual(status, 0, error)
+                    self.assertIn("Finished: downloaded=2 skipped=0 failed=0", output)
+                    api = [(address, header) for path, address, header in requests if path == "/index.php"]
+                    media = [(address, header) for path, address, header in requests if path != "/index.php"]
+                    self.assertEqual(len(api), 2)
+                    self.assertEqual(api[0], api[1])
+                    self.assertIsNone(api[0][1])
+                    self.assertEqual(len(media), 2)
+                    self.assertEqual(len({address for address, _ in media}), 2 if mode in ("fresh", "close") else 1)
+                    self.assertEqual({header for _, header in media}, {"close"} if mode == "close" else {None})
+
+    def test_stale_keep_alive_uses_normal_retry_budget(self):
+        class ClosingHandler(Handler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "5")
+                self.end_headers()
+                self.wfile.write(b"image")
+                self.close_connection = True
+
+        part = self.root / "image.part"
+        url = f"{self.url}/image"
+        with patch.object(self.server, "RequestHandlerClass", ClosingHandler):
+            for retries in (0, 1):
+                client = GelbooruClient(base_url=self.url, credentials={}, delay=0, retries=retries)
+                self.addCleanup(client.close)
+                client.download_media(url, part)
+                stages = []
+
+                def fetch():
+                    return client.download_media(
+                        url, part, on_stage=lambda stage, attempt: stages.append((stage, attempt)),
+                    )
+
+                if retries:
+                    self.assertEqual(fetch(), (5, sha256(b"image").hexdigest()))
+                    self.assertIn(("backoff", 2), stages)
+                    self.assertIn(("connecting", 2), stages)
+                else:
+                    with self.assertRaisesRegex(DownloadError, "failed or returned an incomplete"):
+                        fetch()
+                    self.assertTrue(all(attempt == 1 for _, attempt in stages))
+                self.assertNotIn(("connecting", 1), stages)
 
     def test_parallel_cap_and_failed_download_frees_limit_slot(self):
         pair = Barrier(2, timeout=3)
@@ -427,7 +1031,9 @@ class DownloaderTest(unittest.TestCase):
 
         self.server.route = route
         with patch.object(GelbooruClient, "_defer_requests", observe_cooldown):
-            status, output, error = self.run_config(parallel_downloads=2, limit=3, retries=1)
+            status, output, error = self.run_config(
+                parallel_downloads=2, limit=3, retries=1, media_connection="close",
+            )
         self.assertEqual(status, 0, error)
         self.assertIn("downloaded=3 skipped=0 failed=0", output)
         self.assertTrue(cooldown_set.is_set())

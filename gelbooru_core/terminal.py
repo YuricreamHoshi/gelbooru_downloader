@@ -10,6 +10,16 @@ from typing import TextIO
 from .workflow import ProgressPhase, TransferProgress
 
 
+_STAGE_LABELS = {
+    "proxy": "Proxy / DNS",
+    "queued": "Waiting for request slot",
+    "backoff": "Retry backoff",
+    "connecting": "Connecting",
+    "headers": "Waiting for headers",
+    "receiving": "Receiving",
+}
+
+
 def format_counts(counts: dict[str, int]) -> str:
     return " ".join(f"{key}={value}" for key, value in counts.items())
 
@@ -161,17 +171,27 @@ class TerminalProgress:
                 suffix = f" +{hidden} active"
                 summary = summary[:max(0, width - len(suffix))] + suffix
             self._draw((summary[:width], *rows), size.lines)
-        elif summary != self._summary:
-            self._stream.write(f"\r{summary.ljust(len(self._summary))}")
-            self._stream.flush()
-            self._summary = summary
+        else:
+            stages = dict.fromkeys(
+                _STAGE_LABELS[transfer.stage] for transfer in transfers
+                if transfer.stage != "receiving" or transfer.is_api
+            )
+            if stages:
+                summary += "  " + ", ".join(stages)
+            if summary != self._summary:
+                self._stream.write(f"\r{summary.ljust(len(self._summary))}")
+                self._stream.flush()
+                self._summary = summary
 
     def _file_rows(
         self, transfers: tuple[TransferProgress, ...], now: float, width: int, slots: int,
     ) -> list[str]:
-        visible = []
+        receiving = []
+        visible = transfers[:slots]
         samples = {}
-        for transfer in transfers:
+        for index, transfer in enumerate(transfers):
+            if transfer.stage != "receiving" or transfer.is_api:
+                continue
             previous = self._file_samples.get(transfer.filename)
             if previous is None or previous[0] != transfer.attempt:
                 sample = _SpeedSample(transfer.started_at)
@@ -179,10 +199,15 @@ class TerminalProgress:
                 sample = previous[1]
             sample.update(now, transfer.received_bytes)
             samples[transfer.filename] = transfer.attempt, sample
-            if len(visible) < slots:
-                visible.append((transfer, sample.rate))
+            if index < slots:
+                receiving.append((transfer, sample.rate))
         self._file_samples = samples
-        return _aligned_file_rows(visible, width)
+        progress_rows = iter(_aligned_file_rows(receiving, width))
+        return [
+            next(progress_rows) if transfer.stage == "receiving" and not transfer.is_api
+            else f"{transfer.filename}  {_STAGE_LABELS[transfer.stage]}"[:width]
+            for transfer in visible
+        ]
 
     def _draw(self, rows: tuple[str, ...], height: int) -> None:
         if rows == self._rows:

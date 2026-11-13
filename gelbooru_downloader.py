@@ -26,6 +26,7 @@ def main(argv: list[str] | None = None) -> int:
         client = GelbooruClient(
             base_url=config.base_url, credentials=config.credentials,
             delay=config.delay, retries=config.retries,
+            media_connection=config.media_connection,
         )
         store = DownloadStore(
             output_root=config.output_root, tags=None if config.ids else config.tags,
@@ -37,6 +38,7 @@ def main(argv: list[str] | None = None) -> int:
             counts = run(
                 client, store, tags=search_tags, ids=config.ids, limit=config.limit,
                 parallel_downloads=config.parallel_downloads, on_progress=progress,
+                split_large_files=config.split_large_files,
             )
         finally:
             progress.finish()
