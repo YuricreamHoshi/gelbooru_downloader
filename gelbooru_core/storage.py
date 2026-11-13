@@ -25,6 +25,14 @@ def _tag_folder(tag: str) -> str:
     return safe
 
 
+def _query_folder(tags: list[str]) -> str:
+    name = "__".join(map(_tag_folder, tags))
+    if len(tags) <= 2 or len(name.encode("utf-16-le")) // 2 <= 120:
+        return name
+    encoded_tags = json.dumps(tags, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return f"query-{hashlib.sha256(encoded_tags).hexdigest()[:16]}"
+
+
 def _write_json(path: Path, data: dict) -> None:
     temporary = path.with_name(f".{path.name}.tmp")
     try:
@@ -60,7 +68,7 @@ def _load_manifest(path: Path, tags: list[str], base_url: str) -> dict:
 class DownloadStore:
     def __init__(self, *, output_root: Path, tags: list[str], base_url: str):
         self._tags = tags.copy()
-        self._directory = output_root / "__".join(map(_tag_folder, self._tags))
+        self._directory = output_root / _query_folder(self._tags)
         self._directory.mkdir(parents=True, exist_ok=True)
         self._manifest_path = self._directory / "manifest.json"
         self._manifest = _load_manifest(self._manifest_path, self._tags, base_url)

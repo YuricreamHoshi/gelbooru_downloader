@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 import gelbooru_downloader as app
 from gelbooru_core import config as app_config
 from gelbooru_core.client import DownloadError, GelbooruClient
+from gelbooru_core.storage import DownloadStore
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -71,8 +72,9 @@ class DownloaderTest(unittest.TestCase):
         }
 
     def test_config_pagination_and_optional_limit(self):
+        tags = ["landscape", "sky", "rating:general"]
         exclude = ["comic", "animated"]
-        filtered_query = ["landscape -comic -animated"]
+        filtered_query = ["landscape sky rating:general -comic -animated"]
 
         def route(path, query):
             if path == "/index.php":
@@ -85,6 +87,7 @@ class DownloaderTest(unittest.TestCase):
 
         self.server.route = route
         self.assertEqual(self.run_config(limit=-1)[0], 2)
+        self.assertEqual(self.run_config(tags=[])[0], 2)
         self.assertEqual(self.run_config(limt=1)[0], 2)
         self.assertEqual(self.run_config(exclude="comic")[0], 2)
         for term in ("-comic", "two tags"):
@@ -92,35 +95,55 @@ class DownloaderTest(unittest.TestCase):
             self.assertEqual(status, 2)
             self.assertIn("exclude", error)
         self.assertEqual(self.server.requests, [])
-        self.assertEqual(self.run_config(limit=1, exclude=[])[0], 0)
+        self.assertEqual(self.run_config(tags=tags, limit=1, exclude=[])[0], 0)
         self.assertEqual([path for path, _ in self.server.requests], ["/index.php", "/media/1.png"])
+        self.assertEqual(self.server.requests[0][1]["tags"], ["landscape sky rating:general"])
+        manifest_path, = self.output.parent.glob("*/manifest.json")
+        output_dir = manifest_path.parent
+        self.assertTrue(output_dir.name.startswith("landscape__sky__rating_general-"))
+        self.assertEqual(json.loads(manifest_path.read_text())["query"]["tags"], tags)
         self.server.requests.clear()
 
-        status, output, error = self.run_config(limit=1, exclude=exclude)
+        status, output, error = self.run_config(tags=tags, limit=1, exclude=exclude)
         self.assertEqual(status, 0, error)
         self.assertIn("2/2 downloaded=1 skipped=1 failed=0", output)
         self.assertEqual([path for path, _ in self.server.requests],
                          ["/index.php", "/index.php", "/media/2.png"])
         self.server.requests.clear()
 
-        status, output, error = self.run_config(limit=0)
+        status, output, error = self.run_config(tags=tags, limit=0)
         self.assertEqual(status, 0, error)
         self.assertIn("3/3 downloaded=1 skipped=2 failed=0", output)
         self.assertNotIn("speed=", output)
         self.assertNotIn("\x1b[", output)
         self.assertEqual([query["pid"] for path, query in self.server.requests if path == "/index.php"],
                          [["0"], ["1"], ["2"]])
-        self.assertTrue((self.output / "3.png").is_file())
+        self.assertTrue((output_dir / "3.png").is_file())
 
         self.server.requests.clear()
-        status, output, error = self.run_config(exclude=exclude)
+        status, output, error = self.run_config(tags=tags, exclude=exclude)
         self.assertEqual(status, 0, error)
         self.assertIn("2/2 downloaded=0 skipped=2 failed=0", output)
         self.assertEqual(
             [(path, query.get("pid"), query.get("tags")) for path, query in self.server.requests],
             [("/index.php", [str(page)], filtered_query) for page in range(3)],
         )
-        self.assertTrue((self.output / "3.png").is_file())
+        self.assertTrue((output_dir / "3.png").is_file())
+
+    def test_long_tag_query_reuses_a_short_directory(self):
+        # 64 Python characters, but 124 UTF-16 code units.
+        tags = [character * 20 for character in ("\U0001f331", "\U0001f332", "\U0001f333")]
+        for query in (tags, tags, tags[::-1]):
+            DownloadStore(output_root=self.output.parent, tags=query, base_url=self.url)
+
+        manifests = sorted(self.output.parent.glob("*/manifest.json"))
+        self.assertEqual(len(manifests), 2)
+        for path in manifests:
+            self.assertRegex(path.parent.name, r"^query-[0-9a-f]{16}$")
+        self.assertCountEqual(
+            [json.loads(path.read_text())["query"]["tags"] for path in manifests],
+            [tags, tags[::-1]],
+        )
 
     def test_terminal_updates_active_files_and_erases_completed_rows(self):
         both_rates = Event()

@@ -60,10 +60,10 @@ class Config:
         tags = data.get("tags")
         if not (
             isinstance(tags, list)
-            and 1 <= len(tags) <= 2
+            and tags
             and all(_is_query_term(tag) for tag in tags)
         ):
-            raise ConfigError("tags must contain one or two nonempty single tags")
+            raise ConfigError("tags must contain at least one nonempty single tag")
         exclude = data.get("exclude", [])
         if not isinstance(exclude, list) or any(
             not _is_query_term(term) or term.startswith("-") for term in exclude

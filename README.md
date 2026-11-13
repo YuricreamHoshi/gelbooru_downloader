@@ -14,7 +14,7 @@ Copy-Item config.example.json config.json
 
 ```json
 {
-  "tags": ["landscape", "rating:general"],
+  "tags": ["landscape", "sky", "rating:general"],
   "limit": 20,
   "parallel_downloads": 4
 }
@@ -30,7 +30,7 @@ python gelbooru_downloader.py
 
 | 字段 | 默认值 | 可用值 |
 | --- | --- | --- |
-| `tags` | 必填 | 包含一到两个字符串的数组，如 `["landscape"]` 或 `["landscape", "rating:general"]`。每个元素是一个不含空白的 Gelbooru 标签。 |
+| `tags` | 必填 | 包含一个或多个查询词的数组，如 `["landscape", "sky", "rating:general"]`。程序按填写顺序提交查询，普通标签需同时匹配。每项填写一个不含空白的查询词。 |
 | `exclude` | `[]` | 要排除的 Gelbooru 标签或搜索元标签，如 `["comic", "animated"]`。每项填写一个不含空白的查询词，由程序添加前导 `-`。匹配任一排除项的帖子会从搜索结果中去掉。 |
 | `limit` | `0`（不限量） | 非负整数。设为 `0` 或省略时不限量。正整数（如 `20`）表示本次最多成功新增的帖子数，跳过和失败的帖子不占名额。 |
 | `parallel_downloads` | `1` | 正整数。`1` 表示串行，`4` 表示每页最多同时下载四个帖子。 |
@@ -45,7 +45,7 @@ python gelbooru_downloader.py
 
 ```json
 {
-  "tags": ["landscape", "rating:general"],
+  "tags": ["landscape", "sky", "rating:general"],
   "exclude": ["comic", "animated"],
   "limit": 20,
   "parallel_downloads": 4,
@@ -65,6 +65,8 @@ python gelbooru_downloader.py
 交互式终端顶部显示下载计数和合计速度。下方每个正在传输的原文件占一行，显示进度条、已接收大小、总大小和下载速度。服务器未提供总大小时显示 `?`。传输结束后，对应行会清除。
 
 默认在 `downloads/` 下按标签组合建立目录，保存原文件 `<帖子 ID>.<扩展名>` 和元数据 `<帖子 ID>.json`。`manifest.json` 记录已完成的帖子、文件大小和 SHA-256，单帖失败原因写入 `errors.jsonl`。
+
+目录名按 `tags` 的填写顺序生成。三个或更多标签的组合名称过长时，目录名会缩短为 `query-<摘要>`，完整标签仍可在 manifest 中查看。
 
 修改 `exclude` 后，原有 `tags` 对应的目录和 manifest 继续用于续跑。排除条件作用于本次搜索，已经下载的文件会保留。
 
