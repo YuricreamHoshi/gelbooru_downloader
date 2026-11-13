@@ -44,8 +44,7 @@ def _write_json(path: Path, data: dict) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _load_manifest(path: Path, tags: list[str], base_url: str) -> dict:
-    query = {"tags": tags, "base_url": base_url}
+def _load_manifest(path: Path, query: dict) -> dict:
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -66,12 +65,18 @@ def _load_manifest(path: Path, tags: list[str], base_url: str) -> dict:
 
 
 class DownloadStore:
-    def __init__(self, *, output_root: Path, tags: list[str], base_url: str):
-        self._tags = tags.copy()
-        self._directory = output_root / _query_folder(self._tags)
+    def __init__(self, *, output_root: Path, tags: list[str] | None, base_url: str):
+        self._tags = [] if tags is None else tags.copy()
+        if tags is None:
+            folder = "by-id"
+            query = {"mode": "ids", "base_url": base_url}
+        else:
+            folder = _query_folder(self._tags)
+            query = {"tags": self._tags, "base_url": base_url}
+        self._directory = output_root / folder
         self._directory.mkdir(parents=True, exist_ok=True)
         self._manifest_path = self._directory / "manifest.json"
-        self._manifest = _load_manifest(self._manifest_path, self._tags, base_url)
+        self._manifest = _load_manifest(self._manifest_path, query)
         self._posts = self._manifest["posts"]
 
     def is_completed(self, post_id: int) -> bool:

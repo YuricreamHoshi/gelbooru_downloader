@@ -33,6 +33,10 @@ class RateLimited(DownloadError):
     pass
 
 
+class PostNotFound(DownloadError):
+    pass
+
+
 class IncompleteTransfer(DownloadError):
     pass
 
@@ -116,17 +120,32 @@ class GelbooruClient:
             self._next_request = max(self._next_request, retry_at)
 
     def fetch_page(self, tags: list[str], pid: int) -> Page:
-        params = {
-            "page": "dapi", "s": "post", "q": "index", "json": 1,
-            "tags": " ".join(tags), "limit": PAGE_SIZE, "pid": pid,
-            **self._credentials,
-        }
-        url = f"{self._base_url}/index.php?{urlencode(params)}"
+        url = self._post_url(tags=" ".join(tags), limit=PAGE_SIZE, pid=pid)
         raw_posts, total = self._fetch(url, lambda response: _read_page(response, pid), api=True)
         posts = [_normalize_post(raw) for raw in raw_posts]
         identity = [post.id or raw for post, raw in zip(posts, raw_posts)]
         fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).digest()
         return Page(posts, total, fingerprint)
+
+    def fetch_post(self, post_id: int) -> Post:
+        url = self._post_url(id=post_id)
+        raw_posts, _ = self._fetch(
+            url, lambda response: _read_page(response, 0), api=True, missing_post_id=post_id,
+        )
+        if not raw_posts:
+            raise PostNotFound(f"post {post_id} was not found")
+        if len(raw_posts) == 1:
+            post = _normalize_post(raw_posts[0])
+            if post.id == post_id:
+                return post
+        raise PostNotFound(f"API returned an unexpected result for post {post_id}")
+
+    def _post_url(self, **filters: str | int) -> str:
+        params = {
+            "page": "dapi", "s": "post", "q": "index", "json": 1,
+            **filters, **self._credentials,
+        }
+        return f"{self._base_url}/index.php?{urlencode(params)}"
 
     def download_media(
         self,
@@ -163,7 +182,7 @@ class GelbooruClient:
             self.stop(error)
             raise
 
-    def _fetch(self, url, read, *, api=False, referer: str | None = None):
+    def _fetch(self, url, read, *, api=False, referer: str | None = None, missing_post_id: int | None = None):
         label = "API request" if api else "media download"
         headers = {"User-Agent": "gelbooru_downloader/1.0"}
         if referer is not None:
@@ -184,7 +203,11 @@ class GelbooruClient:
                 wait = _retry_after(error.headers.get("Retry-After"))
                 error.close()
                 if api and code in (401, 403):
-                    raise DownloadError("API access denied. Check user_id and api_key in config.json.") from None
+                    denied = DownloadError("API access denied. Check user_id and api_key in config.json.")
+                    self.stop(denied)
+                    raise denied from None
+                if code == 404 and missing_post_id is not None:
+                    raise PostNotFound(f"post {missing_post_id} was not found (HTTP 404)") from None
                 if code != 429 and not 500 <= code <= 599:
                     raise DownloadError(f"{label} returned HTTP {code}") from None
                 rate_limited = code == 429

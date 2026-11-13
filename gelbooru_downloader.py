@@ -1,4 +1,4 @@
-"""Download original Gelbooru files and metadata for a configured tag query."""
+"""Download original Gelbooru files and metadata by tags or post IDs."""
 
 import argparse
 from pathlib import Path
@@ -28,13 +28,14 @@ def main(argv: list[str] | None = None) -> int:
             delay=config.delay, retries=config.retries,
         )
         store = DownloadStore(
-            output_root=config.output_root, tags=config.tags, base_url=config.base_url,
+            output_root=config.output_root, tags=None if config.ids else config.tags,
+            base_url=config.base_url,
         )
         search_tags = config.tags + [f"-{term}" for term in config.exclude]
         progress = TerminalProgress(sys.stdout)
         try:
             counts = run(
-                client, store, tags=search_tags, limit=config.limit,
+                client, store, tags=search_tags, ids=config.ids, limit=config.limit,
                 parallel_downloads=config.parallel_downloads, on_progress=progress,
             )
         finally:

@@ -11,7 +11,7 @@ from threading import Lock
 from time import monotonic
 from typing import Literal
 
-from .client import DownloadError, GelbooruClient, Post, RateLimited
+from .client import DownloadError, GelbooruClient, Post, PostNotFound
 from .storage import DownloadStore
 
 
@@ -40,6 +40,7 @@ def run(
     limit: int | None,
     parallel_downloads: int,
     on_progress: ProgressReporter,
+    ids: list[int] | None = None,
 ) -> dict[str, int]:
     counts = {"downloaded": 0, "skipped": 0, "failed": 0}
     seen_posts: set[int] = set()
@@ -83,25 +84,53 @@ def run(
                 counts["skipped"] += 1
             report("post")
 
+    def id_candidates(post_ids: list[int]) -> Iterator[tuple[int, None]]:
+        for post_id in post_ids:
+            if store.is_completed(post_id):
+                counts["skipped"] += 1
+                report("post")
+            else:
+                yield post_id, None
+
+    def download_candidate(post_id: int, post: Post | None, part: Path) -> tuple[Post, int, str]:
+        if post is None:
+            try:
+                post = client.fetch_post(post_id)
+            except PostNotFound:
+                raise
+            except DownloadError as error:
+                client.stop(error)
+                raise
+        size, digest = client.download_media(
+            post.file_url, part,
+            on_start=partial(start_transfer, post_id, f"{post_id}{post.extension}"),
+            on_bytes=partial(record_bytes, post_id),
+        )
+        return post, size, digest
+
     executor = ThreadPoolExecutor(max_workers=parallel_downloads)
-    pending: dict[Future[tuple[int, str]], tuple[int, Post, Path]] = {}
-    completed: Queue[Future[tuple[int, str]]] = Queue()
+    pending: dict[Future[tuple[Post, int, str]], tuple[int, Path]] = {}
+    completed: Queue[Future[tuple[Post, int, str]]] = Queue()
     parts: set[Path] = set()
     try:
         for pid in count():
-            page = client.fetch_page(tags, pid)
-            if pid == 0:
-                total = page.total
-            if not page.posts:
-                report("empty")
-                return counts
-
-            if page.fingerprint in seen_pages:
-                raise DownloadError("API returned a repeated page")
-            seen_pages.add(page.fingerprint)
+            posts: Iterator[tuple[int, Post | None]]
+            if ids:
+                total = len(ids)
+                posts = id_candidates(ids)
+            else:
+                page = client.fetch_page(tags, pid)
+                if pid == 0:
+                    total = page.total
+                if not page.posts:
+                    report("empty")
+                    return counts
+                if page.fingerprint in seen_pages:
+                    raise DownloadError("API returned a repeated page")
+                seen_pages.add(page.fingerprint)
+                posts = candidates(page.posts)
 
             report("start")
-            posts = candidates(page.posts)
             while True:
                 client.check_running()
                 # Every outstanding transfer reserves one possible success.
@@ -114,14 +143,10 @@ def run(
                         break
                     client.check_running()
                     post_id, post = candidate
-                    part = store.prepare(post_id, post.extension)
+                    part = store.prepare(post_id, post.extension if post is not None else ".bin")
                     parts.add(part)
-                    future = executor.submit(
-                        client.download_media, post.file_url, part,
-                        on_start=partial(start_transfer, post_id, f"{post_id}{post.extension}"),
-                        on_bytes=partial(record_bytes, post_id),
-                    )
-                    pending[future] = post_id, post, part
+                    future = executor.submit(download_candidate, post_id, post, part)
+                    pending[future] = post_id, part
                     future.add_done_callback(completed.put)
 
                 if not pending:
@@ -133,16 +158,15 @@ def run(
                     report("tick")
                     continue
                 client.check_running()
-                post_id, post, part = pending.pop(future)
+                post_id, part = pending.pop(future)
                 with progress_lock:
                     finished = active.pop(post_id, None)
                 if finished is not None:
                     report("tick")
                 try:
-                    size, digest = future.result()
-                except RateLimited:
-                    raise
+                    post, size, digest = future.result()
                 except DownloadError as error:
+                    client.check_running()
                     part.unlink(missing_ok=True)
                     store.record_failure(post_id, str(error))
                     counts["failed"] += 1
@@ -156,7 +180,7 @@ def run(
                 report("post")
 
             report("page")
-            if limit is not None and counts["downloaded"] >= limit:
+            if ids or (limit is not None and counts["downloaded"] >= limit):
                 return counts
             report("idle")
     except BaseException:

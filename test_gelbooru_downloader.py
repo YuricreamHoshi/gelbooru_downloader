@@ -145,6 +145,54 @@ class DownloaderTest(unittest.TestCase):
             [tags, tags[::-1]],
         )
 
+    def test_downloads_by_id_and_skips_completed_ids_before_lookup(self):
+        def route(path, query):
+            if path == "/index.php":
+                post_id = int(query["id"][0])
+                if post_id == 9:
+                    return 404, {}, b"missing"
+                if post_id == 10:
+                    return self.page(total=0)
+                if post_id == 11:
+                    return self.page(99, total=1)
+                return self.page(post_id, total=1)
+            return 200, {}, b"original"
+
+        self.server.route = route
+        # Exercise config parsing without the helper's default tags.
+        self.config.write_text(json.dumps({
+            "ids": [7, 7, 8], "base_url": self.url, "output_root": "files",
+            "delay": 0, "limit": 1,
+        }), encoding="utf-8")
+        with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
+            self.assertEqual(app.main(["--config", str(self.config)]), 0, errors.getvalue())
+        self.assertIn("1/2 downloaded=1 skipped=0 failed=0", output.getvalue())
+        self.assertEqual([path for path, _ in self.server.requests], ["/index.php", "/media/7.png"])
+
+        self.server.requests.clear()
+        self.assertEqual(self.run_config(ids=[True])[0], 2)
+        self.assertEqual(self.server.requests, [])
+        status, output, error = self.run_config(
+            ids=[7, 9, 10, 11, 8, 8, 12], tags=["other"], exclude=["landscape"], limit=1,
+        )
+        self.assertEqual(status, 0, error)
+        self.assertIn("5/6 downloaded=1 skipped=1 failed=3", output)
+        self.assertEqual(
+            [(path, query.get("id")) for path, query in self.server.requests],
+            [("/index.php", [post_id]) for post_id in ("9", "10", "11", "8")]
+            + [("/media/8.png", None)],
+        )
+        self.assertTrue(all("tags" not in query for _, query in self.server.requests))
+        folder = self.output.parent / "by-id"
+        manifest = json.loads((folder / "manifest.json").read_text())
+        self.assertEqual(manifest["query"], {"mode": "ids", "base_url": self.url})
+        self.assertEqual(set(manifest["posts"]), {"7", "8"})
+        self.assertEqual(json.loads((folder / "8.json").read_text())["id"], 8)
+        self.assertEqual(
+            [json.loads(line)["post_id"] for line in (folder / "errors.jsonl").read_text().splitlines()],
+            [9, 10, 11],
+        )
+
     def test_terminal_updates_active_files_and_erases_completed_rows(self):
         both_rates = Event()
         first_erased = Event()

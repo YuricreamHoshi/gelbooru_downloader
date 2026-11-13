@@ -37,6 +37,7 @@ class Config:
     base_url: str
     credentials: dict[str, str] = field(repr=False)
     exclude: list[str] = field(default_factory=list)
+    ids: list[int] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: Path) -> Config:
@@ -51,24 +52,27 @@ class Config:
         if not isinstance(data, dict):
             raise ConfigError("config file must contain a JSON object")
         fields = {
-            "tags", "exclude", "limit", "parallel_downloads", "output_root", "delay",
+            "tags", "exclude", "ids", "limit", "parallel_downloads", "output_root", "delay",
             "retries", "base_url", "user_id", "api_key",
         }
         if data.keys() - fields:
             raise ConfigError("unknown config field. Allowed fields: " + ", ".join(sorted(fields)))
 
-        tags = data.get("tags")
-        if not (
-            isinstance(tags, list)
-            and tags
-            and all(_is_query_term(tag) for tag in tags)
-        ):
-            raise ConfigError("tags must contain at least one nonempty single tag")
-        exclude = data.get("exclude", [])
-        if not isinstance(exclude, list) or any(
-            not _is_query_term(term) or term.startswith("-") for term in exclude
-        ):
-            raise ConfigError("exclude must be a list of nonempty single tags without a leading '-'")
+        ids = data.get("ids", [])
+        if not isinstance(ids, list) or any(type(post_id) is not int or post_id < 1 for post_id in ids):
+            raise ConfigError("ids must be a list of positive integers")
+        ids = list(dict.fromkeys(ids))
+
+        tags, exclude = [], []
+        if not ids:
+            tags = data.get("tags")
+            if not isinstance(tags, list) or not tags or not all(map(_is_query_term, tags)):
+                raise ConfigError("tags must contain at least one nonempty single tag when ids is empty")
+            exclude = data.get("exclude", [])
+            if not isinstance(exclude, list) or any(
+                not _is_query_term(term) or term.startswith("-") for term in exclude
+            ):
+                raise ConfigError("exclude must be a list of nonempty single tags without a leading '-'")
         limit = data.get("limit", 0)
         if type(limit) is not int or limit < 0:
             raise ConfigError("limit must be a nonnegative integer")
@@ -102,5 +106,5 @@ class Config:
 
         return cls(
             tags, limit or None, parallel_downloads, path.parent / root, float(delay), retries,
-            base_url.rstrip("/"), credentials, exclude=exclude,
+            base_url.rstrip("/"), credentials, exclude=exclude, ids=ids,
         )
