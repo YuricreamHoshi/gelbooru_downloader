@@ -1,16 +1,18 @@
 # gelbooru_downloader
 
-按标签从 Gelbooru 下载原文件和帖子元数据。支持并行下载，中断后可用同一份配置继续。
+按标签批量下载 Gelbooru 的原文件和帖子元数据。下载完成的帖子会记入本地清单，方便下次接着下载。
 
 ## 快速开始
 
-需要 Python 3.12 或更高版本，无需安装第三方依赖。首次使用时，在项目目录运行：
+使用 Python 3.12 或更高版本。程序只使用 Python 标准库。
+
+首次使用时，在项目目录打开 PowerShell，将 [config.example.json](config.example.json) 复制为本地配置。
 
 ```powershell
 Copy-Item config.example.json config.json
 ```
 
-编辑 `config.json`。例如，最多新增 20 个帖子，同时下载最多 4 个：
+用下面的内容替换 `config.json`。这个例子搜索带有 `landscape` 标签的全年龄帖子，本次最多成功新增 20 个文件，最多同时使用 4 个下载线程。
 
 ```json
 {
@@ -20,30 +22,42 @@ Copy-Item config.example.json config.json
 }
 ```
 
+保存配置后运行下载器。
+
 ```powershell
 python gelbooru_downloader.py
 ```
 
-脚本默认读取与它同目录的 `config.json`。可以用 `python gelbooru_downloader.py --config PATH` 指定其他配置文件。
+下载器默认读取脚本旁的 `config.json`，结果保存在该配置所在目录的 `downloads/` 下。要使用另一份配置，将下面的路径替换为你的配置文件路径。
+
+```powershell
+python gelbooru_downloader.py --config "D:/Gelbooru/landscape.json"
+```
 
 ## 配置
 
+配置文件使用 UTF-8 编码和 JSON 格式。可选字段可直接省略。字段名须与下表一致，字段值须符合对应的类型。
+
 | 字段 | 默认值 | 可用值 |
 | --- | --- | --- |
-| `tags` | 必填 | 包含一到两个字符串的数组，如 `["landscape"]` 或 `["landscape", "rating:general"]`。每个元素是一个不含空白的 Gelbooru 标签。 |
-| `exclude` | `[]` | 要排除的 Gelbooru 标签或搜索元标签，如 `["comic", "animated"]`。每项填写一个不含空白的查询词，由程序添加前导 `-`。匹配任一排除项的帖子会从搜索结果中去掉。 |
-| `limit` | `0`（不限量） | 非负整数。设为 `0` 或省略时不限量。正整数（如 `20`）表示本次最多成功新增的帖子数，跳过和失败的帖子不占名额。 |
-| `parallel_downloads` | `1` | 正整数，表示下载 worker 总数。`1` 表示串行。 |
-| `output_root` | `"downloads"` | 非空路径字符串，如 `"downloads"` 或 `"D:/Gelbooru"`。相对路径以配置文件所在目录为基准。 |
-| `delay` | `1.0` | 大于等于零的有限数字，如 `0.5`。单位为秒，所有线程共享此请求间隔。`0` 表示不额外设置请求间隔。 |
-| `retries` | `3` | 大于等于零的整数，如 `2`。`0` 表示每个请求只尝试一次。 |
-| `media_connection` | `"reuse"` | 媒体请求的 HTTP 连接策略。`"reuse"` 复用同一线程中可用的连接，`"fresh"` 每次新建连接，`"close"` 每次新建并发送 `Connection: close`。 |
-| `split_large_files` | `false` | 设为 `true` 后，当前页的待下载文件优先获得 worker。若还有空闲 worker，支持范围请求的文件可使用第二个 worker。文件须至少 4 MiB，且剩余至少 2 MiB。两个 worker 共用总并行预算，仍按一个文件计数。 |
-| `base_url` | `"https://gelbooru.com"` | HTTP 或 HTTPS 服务基础地址，如 `"http://127.0.0.1:8000"`。地址里不填账号、查询参数或片段。 |
-| `user_id` | 未设置 | Gelbooru 账号 ID。可以用正整数 `123456`，也可以用最多 20 位的数字字符串 `"123456"`。 |
-| `api_key` | 未设置 | Gelbooru API 密钥，填为带双引号的非空字符串。 |
+| `tags` | 必填 | 由 1 至 2 个标签或搜索词组成的数组。每项是非空且不含空白的字符串，例如 `["landscape", "rating:general"]`。 |
+| `exclude` | `[]` | 要排除的标签或搜索词数组，例如 `["comic", "animated"]`。每项填写单个词，程序会添加前导 `-`。 |
+| `limit` | `0` | 非负整数。`0` 表示不限量。正整数限制本次成功新增的帖子数，跳过和失败的帖子不占名额。 |
+| `parallel_downloads` | `1` | 正整数。设置下载线程总数，`1` 表示逐个下载。 |
+| `output_root` | `"downloads"` | 非空目录路径，例如 `"D:/Gelbooru"`。相对路径以配置文件所在目录为基准。 |
+| `delay` | `1.0` | 大于等于 0 的有限数字，单位为秒。`0` 取消常规请求间隔。 |
+| `retries` | `3` | 非负整数。每个请求最多重试的次数，初次尝试另计。`0` 表示只尝试一次。 |
+| `media_connection` | `"reuse"` | 媒体连接方式，可选 `"reuse"`、`"fresh"` 或 `"close"`。 |
+| `split_large_files` | `false` | 布尔值。设为 `true` 后允许符合条件的大文件使用第二个下载线程。 |
+| `base_url` | `"https://gelbooru.com"` | HTTP 或 HTTPS 服务的基础地址，例如 `"http://127.0.0.1:8000"`。使用不含账号、查询参数或片段的地址。 |
+| `user_id` | 未设置 | Gelbooru 账号 ID。接受正整数或由 1 至 20 位数字组成、值大于 0 的字符串。 |
+| `api_key` | 未设置 | Gelbooru API 密钥。所有字符须可打印，且至少有一个非空白字符。 |
 
-下面的示例包含全部字段。省略可选字段即可使用默认值，配置不接受 `null`。
+### API 凭据
+
+如果 API 要求认证，登录 Gelbooru 后在 **API Access Credentials** 找到账号 ID 和 API 密钥，将它们分别填入 `user_id` 和 `api_key`。这两个字段须成对填写或一并省略。程序只把这些凭据发送到官方 API。根目录的 `config.json` 已被 Git 忽略。[Gelbooru 账号设置](https://gelbooru.com/index.php?page=account&s=options)
+
+下面是一份完整配置。使用前请将示例账号 ID 和密钥占位符替换为自己的值。
 
 ```json
 {
@@ -62,14 +76,34 @@ python gelbooru_downloader.py
 }
 ```
 
-需要认证时，登录后打开账号设置，找到 **API Access Credentials**。把 `user_id=` 后的数字和 `api_key=` 后的密钥分别填入对应字段。两个字段须成对提供，不使用凭据时一起省略。凭据只发送到官方 API，默认的 `config.json` 已被 Git 忽略。[Gelbooru 账号设置](https://gelbooru.com/index.php?page=account&s=options)
+## 下载策略
+
+**并行数和请求间隔。** `parallel_downloads` 决定有多少个下载线程可以同时工作。`delay` 决定两次请求获得发送许可之间的最短间隔，API、原文件和分块请求都共用这个间隔。已经开始的文件传输可以同时进行。程序从已就绪的请求里选择最早入队的一个。正在等待重试的请求在等待结束后才算就绪。
+
+**媒体连接。** 默认的 `reuse` 会复用同一线程中仍可使用的连接，减少重复建连。`fresh` 为每次媒体请求新建连接。`close` 也每次新建连接，并发送 `Connection: close`。三种设置只影响媒体请求，整批耗时也取决于代理、网络和文件传输速度。
+
+**大文件分块。** `split_large_files` 默认关闭。开启后，当前页排队的文件先获得下载线程。有空闲线程时，文件至少为 4 MiB、剩余至少为 2 MiB，且原下载已观察至少 2 秒、估计还需至少 8 秒，程序才会考虑分块。只有服务端的字节范围响应通过校验，第二个线程才会接手文件尾部。每个文件最多使用两个线程，共用 `parallel_downloads` 的额度，完成后合并并计为一个下载成功的帖子。
 
 ## 下载结果与续跑
 
-交互式终端顶部显示下载计数和合计速度。下方显示 API 查询和各文件当前所处的阶段，包括代理与 DNS、排队、建连、等待响应头及重试等待。原文件开始传输后，该行显示进度条、已接收大小、总大小和下载速度。服务器未提供总大小时显示 `?`。请求结束后，对应行会清除。
+交互式终端会显示下载计数和合计速度。支持多行显示的终端还会列出 API 查询和各文件的当前阶段，例如排队、建连和等待重试。开始传输后，文件行显示进度条、已接收大小和速度。总大小未知时显示 `?`。
 
-默认在 `downloads/` 下按标签组合建立目录，保存原文件 `<帖子 ID>.<扩展名>` 和元数据 `<帖子 ID>.json`。`manifest.json` 记录已完成的帖子、文件大小和 SHA-256，单帖失败原因写入 `errors.jsonl`。
+程序会在 `output_root` 下为每个 `tags` 组合建立子目录。打开对应目录即可找到以下文件。
 
-修改 `exclude` 后，原有 `tags` 对应的目录和 manifest 继续用于续跑。排除条件作用于本次搜索，已经下载的文件会保留。
+- `<帖子 ID>.<扩展名>` 是下载到本地的原文件。
+- `<帖子 ID>.json` 保存该帖的标签、评分、尺寸和原文件 URL 等元数据。
+- `manifest.json` 记录已完成的帖子、对应文件、字节数和 SHA-256。
+- `errors.jsonl` 在有单帖失败时记录帖子 ID 和失败原因，每行一条。
 
-按 `Ctrl+C` 中断后，用同一份配置重新运行。如果帖子已记入 manifest、原文件和元数据都存在且原文件大小吻合，脚本会跳过它。未完成的帖子会重新下载。每次运行都重新计算 `limit` 的新增名额。
+按 `Ctrl+C` 中断后，用同一份配置重新运行即可续跑。程序会跳过已记入清单、原文件和元数据均存在且原文件大小与记录一致的帖子。未完成的帖子会重新下载，`limit` 的新增名额也会重新计算。
+
+调整 `exclude` 只影响下一次搜索，之前下载的文件仍保存在原目录。切换到不同的 API 地址时，请为同一标签组合指定新的 `output_root`，因为清单会核对原 API 地址。
+
+## 常见问题
+
+| 现象 | 处理办法 |
+| --- | --- |
+| 出现 `Config error` | 检查读取的是哪份配置。若报错给出行号和列号，先修正该处的 JSON 语法，再对照配置表核对字段和值的类型。 |
+| API 返回 `401` 或 `403` | 核对 `user_id` 和 `api_key` 是否成对填写、是否取自同一账号，以及 `base_url` 是否指向预期的服务。 |
+| 持续收到 `HTTP 429` | 这是服务器限流。程序会暂停后续请求，按服务器提供的 `Retry-After` 或自身退避时间等待。重试耗尽后本次运行会停止。稍后再运行，反复遇到限流时可调大 `delay`。 |
+| 有帖子下载失败 | 查看对应标签目录下的 `errors.jsonl`。处理问题后重新运行，程序会跳过已完成的帖子。 |
