@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 from http.client import HTTPException, HTTPResponse
+from itertools import count
 import json
 import math
 from pathlib import Path
@@ -60,6 +61,13 @@ class Page:
     fingerprint: bytes
 
 
+@dataclass(frozen=True)
+class _RequestWaiter:
+    sequence: int
+    ready_at: float
+    queued_at: float
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -93,8 +101,11 @@ class GelbooruClient:
         self._media_connection = media_connection
         self._next_request = 0.0
         self._request_gate = Condition()
+        self._waiters: dict[int, _RequestWaiter] = {}
+        self._request_sequence = count()
+        self._gate_observer: Callable[[_RequestWaiter, float, str], None] | None = None
         self._stop_error: tuple[type[Exception], tuple] | None = None
-        self._proxy = ProxyPolicy(self._request_gate, self._raise_if_stopped)
+        self._proxy = ProxyPolicy(Condition(), self.check_running)
         self._connections = ConnectionPool()
         self._thread = local()
 
@@ -108,6 +119,7 @@ class GelbooruClient:
                 error = error if error is not None else CancelledError()
                 self._stop_error = (type(error), error.args)
             self._request_gate.notify_all()
+        self._proxy.wake_waiters()
 
     def _raise_if_stopped(self) -> None:
         if self._stop_error is not None:
@@ -119,21 +131,49 @@ class GelbooruClient:
             self._raise_if_stopped()
 
     def _wait_for_request(self, retry_at: float, check_transfer: Callable[[], None] | None = None) -> None:
-        with self._request_gate:
-            while True:
-                self._raise_if_stopped()
-                if check_transfer is not None:
-                    check_transfer()
-                now = time.monotonic()
-                wait = max(self._next_request, retry_at) - now
-                if wait <= 0:
-                    self._next_request = now + self._delay
-                    return
-                self._request_gate.wait(timeout=min(wait, 0.2 if check_transfer is not None else 60))
+        reason = "interrupted"
+        poll_cap = 0.2 if check_transfer is not None else 60
+        waiter = None
+        try:
+            with self._request_gate:
+                waiter = _RequestWaiter(next(self._request_sequence), retry_at, time.monotonic())
+                try:
+                    self._waiters[waiter.sequence] = waiter
+                    self._request_gate.notify_all()
+                    while True:
+                        self._raise_if_stopped()
+                        if check_transfer is not None:
+                            check_transfer()
+                        now = time.monotonic()
+                        first = next((w for w in self._waiters.values() if w.ready_at <= now), None)
+                        if first is waiter and now >= self._next_request:
+                            self._next_request = now + self._delay
+                            reason = "admitted"
+                            left_at = now
+                            return
+                        deadline = min(
+                            (w.ready_at for w in self._waiters.values() if w.ready_at > now),
+                            default=now + poll_cap,
+                        )
+                        if self._next_request > now:
+                            deadline = min(deadline, self._next_request)
+                        self._request_gate.wait(timeout=min(poll_cap, deadline - now))
+                except BaseException as error:
+                    reason = "stopped" if self._stop_error is not None else type(error).__name__
+                    raise
+                finally:
+                    if reason != "admitted":
+                        left_at = time.monotonic()
+                    self._waiters.pop(waiter.sequence, None)
+                    self._request_gate.notify_all()
+        finally:
+            if waiter is not None and self._gate_observer is not None:
+                self._gate_observer(waiter, left_at, reason)
 
     def _defer_requests(self, retry_at: float) -> None:
         with self._request_gate:
             self._next_request = max(self._next_request, retry_at)
+            self._request_gate.notify_all()
 
     def fetch_page(self, tags: list[str], pid: int, *, on_stage: StageReporter | None = None) -> Page:
         params = {

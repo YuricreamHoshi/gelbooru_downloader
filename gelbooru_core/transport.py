@@ -81,6 +81,10 @@ class ProxyPolicy:
         self._cache: OrderedDict[str, tuple[float, bool]] = OrderedDict()
         self._checking: set[tuple[int, str]] = set()
 
+    def wake_waiters(self) -> None:
+        with self._gate:
+            self._gate.notify_all()
+
     def _refresh(self) -> _ProxySettings:
         settings = _proxy_settings()
         if settings != self._settings:

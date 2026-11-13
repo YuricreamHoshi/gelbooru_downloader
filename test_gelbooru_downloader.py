@@ -536,7 +536,7 @@ class DownloaderTest(unittest.TestCase):
         def prepare():
             client._proxy.prepare(transport.TransportRequest(self.url, {}))
 
-        wait = client._request_gate.wait
+        wait = client._proxy._gate.wait
 
         def observed_wait(*args, **kwargs):
             waiting.set()
@@ -545,7 +545,7 @@ class DownloaderTest(unittest.TestCase):
         with (
             patch.object(transport, "_proxy_settings", return_value=settings),
             patch.object(transport.urllib_request, "proxy_bypass", side_effect=bypass),
-            patch.object(client._request_gate, "wait", side_effect=observed_wait),
+            patch.object(client._proxy._gate, "wait", side_effect=observed_wait),
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
             first = pool.submit(prepare)
@@ -560,6 +560,89 @@ class DownloaderTest(unittest.TestCase):
                 release.set()
             with self.assertRaises(CancelledError):
                 first.result(3)
+
+    def test_request_gate_admits_oldest_ready_waiter(self):
+        client = GelbooruClient(base_url=self.url, credentials={}, delay=1, retries=0)
+        now = [0.0]
+        waiting = [Event() for _ in range(4)]
+        events = []
+        wait = client._request_gate.wait
+        client._next_request = 1
+        client._gate_observer = lambda item, at, reason: events.append((item.sequence, at, reason))
+
+        def wait_once(timeout):
+            self.assertGreater(timeout, 0)
+            waiting[len(client._waiters) - 1].set()
+            return wait(2)
+
+        def advance(at):
+            with client._request_gate:
+                now[0] = at
+                client._request_gate.notify_all()
+
+        with (
+            patch("gelbooru_core.client.time", monotonic=lambda: now[0]),
+            patch.object(client._request_gate, "wait", side_effect=wait_once),
+            ThreadPoolExecutor(max_workers=4) as pool,
+        ):
+            try:
+                old = pool.submit(client._wait_for_request, 3)
+                self.assertTrue(waiting[0].wait(2))
+                first = pool.submit(client._wait_for_request, 0)
+                self.assertTrue(waiting[1].wait(2))
+                second = pool.submit(client._wait_for_request, 0)
+                self.assertTrue(waiting[2].wait(2))
+                advance(0.5)  # Spurious wake before the next admission.
+                advance(1)
+                first.result(2)
+                retry = pool.submit(client._wait_for_request, 0)
+                advance(2)
+                second.result(2)
+                advance(3)
+                old.result(2)
+                advance(4)
+                retry.result(2)
+                self.assertEqual(events, [(1, 1, "admitted"), (2, 2, "admitted"),
+                                          (0, 3, "admitted"), (3, 4, "admitted")])
+                self.assertEqual(client._waiters, {})
+            finally:
+                client.stop()
+
+    def test_request_gate_releases_cancelled_tickets(self):
+        client = GelbooruClient(base_url=self.url, credentials={}, delay=0, retries=0)
+        waiting = Event()
+        cancelled = Event()
+        wait = client._request_gate.wait
+
+        def check():
+            if cancelled.is_set():
+                raise RuntimeError("cancelled by callback")
+            waiting.set()
+
+        client._next_request = monotonic() + 60
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                tail = pool.submit(client._wait_for_request, 0, check)
+                self.assertTrue(waiting.wait(2))
+                cancelled.set()
+                with self.assertRaisesRegex(RuntimeError, "cancelled by callback"):
+                    tail.result(2)
+                self.assertEqual(client._waiters, {})
+                client._defer_requests(client._next_request + 1)
+                with patch.object(client._request_gate, "wait", side_effect=lambda timeout: (waiting.set(), wait(timeout))[1]):
+                    waiting.clear()
+                    blocked = pool.submit(client._wait_for_request, 0)
+                    self.assertTrue(waiting.wait(2))
+                    client.stop()
+                    with self.assertRaises(CancelledError):
+                        blocked.result(2)
+                self.assertEqual(client._waiters, {})
+            finally:
+                client.stop()
+        zero = GelbooruClient(base_url=self.url, credentials={}, delay=0, retries=0)
+        with patch.object(zero._request_gate, "wait", side_effect=AssertionError("unexpected wait")):
+            zero._wait_for_request(0)
+            zero._wait_for_request(0)
 
     def test_reuses_tcp_connection_only_for_complete_responses_on_same_route(self):
         connections = []
