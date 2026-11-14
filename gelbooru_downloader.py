@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 from gelbooru_core.client import DownloadError, GelbooruClient
-from gelbooru_core.config import Config, ConfigError
+from gelbooru_core.config import DIMENSION_FIELDS, Config, ConfigError
 from gelbooru_core.storage import DownloadStore, StorageError
 from gelbooru_core.terminal import TerminalProgress, format_counts
 from gelbooru_core.workflow import run
@@ -35,7 +35,16 @@ def _argument_parser() -> argparse.ArgumentParser:
     excludes.add_argument(
         "--no-exclude", dest="exclude", action="store_const", const=[], help="clear configured exclusions",
     )
-    parser.add_argument("--limit", type=int, help="maximum new posts to save (0 means unlimited)")
+    parser.add_argument("--limit", type=int, help="maximum successfully saved new posts (0 means unlimited)")
+    dimensions = parser.add_argument_group(
+        "pixel dimensions (tag searches only)",
+        "Filtered posts count as skipped. Progress totals come from the server's tag search.",
+    )
+    for dimension in DIMENSION_FIELDS:
+        dimensions.add_argument(
+            f"--{dimension}", type=int, nargs=2, metavar=("MIN", "MAX"),
+            help=f"replace the inclusive {dimension} range in pixels (0 leaves that bound open)",
+        )
     parser.add_argument("--parallel-downloads", type=int, help="maximum number of download workers")
     parser.add_argument("--output-root", help="output directory, relative to the working directory")
     parser.add_argument("--delay", type=float, help="minimum time between requests in seconds")
@@ -73,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
             counts = run(
                 client, store, tags=search_tags, ids=config.ids, limit=config.limit,
                 parallel_downloads=config.parallel_downloads, on_progress=progress,
-                split_large_files=config.split_large_files,
+                split_large_files=config.split_large_files, dimensions=config.dimensions,
             )
         finally:
             progress.finish()

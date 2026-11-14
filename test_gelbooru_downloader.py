@@ -137,6 +137,61 @@ class DownloaderTest(unittest.TestCase):
         )
         self.assertTrue((output_dir / "3.png").is_file())
 
+    def test_pixel_dimensions_filter_tag_results_before_media_requests(self):
+        sizes = {1: (1919, 1080), 2: (1920, None), 3: ("1920", 1080),
+                 4: (1920, 2161), 5: (3841, 1080), 6: (3840, 2160)}
+        bounds = dict(width=[1920, 3840], height=[1080, 2160])
+
+        def route(path, query):
+            if path != "/index.php":
+                return 200, {}, b"original"
+            if "id" in query:
+                ids = (int(query["id"][0]),)
+            else:
+                ids = {"0": (1, 2, 3, 4), "1": (3, 5, 6)}.get(query["pid"][0], ())
+            status, headers, page = self.page(*ids, total=6)
+            for post in page["post"]:
+                post["width"], height = sizes[post["id"]]
+                if height is not None:
+                    post["height"] = height
+            return status, headers, page
+
+        self.server.route = route
+        status, _, error = self.run_config(**bounds, cli=("--width", "3841", "3840"))
+        self.assertEqual(status, 2)
+        self.assertIn("width minimum must not exceed its maximum", error)
+        for invalid in (1080, [1080], [1080, 2160, 0], [True, 0], ["1080", 0], [0, -1]):
+            with self.subTest(height=invalid):
+                status, _, error = self.run_config(height=invalid)
+                self.assertEqual(status, 2)
+                self.assertIn("height must be an array of two nonnegative integers", error)
+        self.assertEqual(self.server.requests, [])
+
+        status, output, error = self.run_config(**bounds, limit=2)
+        self.assertEqual(status, 0, error)
+        self.assertIn("6/6 downloaded=2 skipped=4 failed=0", output)
+        self.assertEqual([path for path, _ in self.server.requests],
+                         ["/index.php", "/media/3.png", "/index.php", "/media/6.png"])
+        self.assertTrue(all(query["tags"] == ["landscape"]
+                            for path, query in self.server.requests if path == "/index.php"))
+
+        self.server.requests.clear()
+        status, output, error = self.run_config(
+            **bounds, cli=("--width", "0", "3840", "--height", "0", "0"),
+        )
+        self.assertEqual(status, 0, error)
+        self.assertIn("6/6 downloaded=3 skipped=3 failed=0", output)
+        self.assertEqual(sorted(path for path in self.output.glob("*.png")),
+                         [self.output / f"{post_id}.png" for post_id in (1, 2, 3, 4, 6)])
+        self.assertEqual([path for path, _ in self.server.requests if path.startswith("/media/")],
+                         ["/media/1.png", "/media/2.png", "/media/4.png"])
+
+        self.server.requests.clear()
+        status, _, error = self.run_config(ids=[2], **bounds)
+        self.assertEqual(status, 0, error)
+        self.assertEqual([path for path, _ in self.server.requests], ["/index.php", "/media/2.png"])
+        self.assertTrue((self.output.parent / "by-id" / "2.png").is_file())
+
     def test_cli_overrides_config_and_switches_query_modes(self):
         def route(path, query):
             if path != "/index.php":

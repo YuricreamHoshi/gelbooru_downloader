@@ -12,6 +12,7 @@ from time import monotonic
 from typing import Literal
 
 from .client import DownloadError, GelbooruClient, Post, PostNotFound, RangeRejected, RateLimited
+from .config import DimensionFilter
 from .ranges import ByteRange, PieceCancelled, RangeTransfer
 from .storage import DownloadStore
 from .transport import RequestStage
@@ -59,6 +60,7 @@ def run(
     on_progress: ProgressReporter,
     split_large_files: bool = False,
     ids: list[int] | None = None,
+    dimensions: DimensionFilter = DimensionFilter(),
 ) -> dict[str, int]:
     counts = {"downloaded": 0, "skipped": 0, "failed": 0}
     seen_posts: set[int] = set()
@@ -133,7 +135,7 @@ def run(
                 continue
             else:
                 seen_posts.add(post_id)
-                if not store.is_completed(post_id):
+                if dimensions.matches(post.metadata) and not store.is_completed(post_id):
                     yield post_id, post
                     continue
                 counts["skipped"] += 1

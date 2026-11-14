@@ -59,6 +59,7 @@ python gelbooru_downloader.py --config "D:/Gelbooru/landscape.json"
 
 ```powershell
 python gelbooru_downloader.py --tag landscape sky --exclude comic animated --limit 20 --parallel-downloads 4
+python gelbooru_downloader.py --tag landscape --width 1920 3840 --height 1080 0
 python gelbooru_downloader.py --id 123456 789012 --output-root ./downloads
 ```
 
@@ -67,7 +68,10 @@ python gelbooru_downloader.py --id 123456 789012 --output-root ./downloads
 | `--tag TAG [TAG ...]` | 替换 `tags`，切换到按标签下载。 |
 | `--id ID [ID ...]` | 替换 `ids`，切换到按 ID 下载。 |
 | `--exclude TAG [TAG ...]`、`--no-exclude` | 替换或清空 `exclude`。 |
-| `--limit N`、`--parallel-downloads N` | 覆盖 `limit`、`parallel_downloads`。 |
+| `--limit N` | 限制本次成功新增的帖子数，`0` 表示不限量。 |
+| `--width MIN MAX` | 覆盖 `width` 的整个区间，`--width 0 0` 清除宽度限制。 |
+| `--height MIN MAX` | 覆盖 `height` 的整个区间，`--height 0 0` 清除高度限制。 |
+| `--parallel-downloads N` | 覆盖 `parallel_downloads`。 |
 | `--output-root PATH` | 覆盖 `output_root`，相对路径从当前工作目录解析。 |
 | `--delay SECONDS`、`--retries N` | 覆盖 `delay`、`retries`。 |
 | `--base-url URL`、`--media-connection MODE` | 覆盖 `base_url`、`media_connection`。 |
@@ -88,6 +92,8 @@ python gelbooru_downloader.py --id 123456 789012 --output-root ./downloads
 | `ids` | `[]` | 由正整数帖子 ID 组成的数组。省略或填空数组时按标签下载。 |
 | `exclude` | `[]` | 要排除的标签或搜索词数组，例如 `["comic", "animated"]`。每项填写单个词，程序会添加前导 `-`。 |
 | `limit` | `0` | 非负整数。`0` 表示不限量。正整数限制本次成功新增的帖子数，跳过和失败的帖子不占名额。 |
+| `width` | `[0, 0]` | 像素宽度区间 `[最小值, 最大值]`。两项均为非负整数，`0` 表示该边界不限。 |
+| `height` | `[0, 0]` | 像素高度区间 `[最小值, 最大值]`。两项均为非负整数，`0` 表示该边界不限。 |
 | `parallel_downloads` | `1` | 正整数。设置下载线程总数，`1` 表示逐个下载。 |
 | `output_root` | `"downloads"` | 非空目录路径，例如 `"D:/Gelbooru"`。相对路径以配置文件所在目录为基准。 |
 | `delay` | `1.0` | 大于等于 0 的有限数字，单位为秒。`0` 取消常规请求间隔。 |
@@ -97,6 +103,12 @@ python gelbooru_downloader.py --id 123456 789012 --output-root ./downloads
 | `base_url` | `"https://gelbooru.com"` | HTTP 或 HTTPS 服务的基础地址，例如 `"http://127.0.0.1:8000"`。使用不含账号、查询参数或片段的地址。 |
 | `user_id` | 未设置 | Gelbooru 账号 ID。接受正整数或由 1 至 20 位数字组成、值大于 0 的字符串。 |
 | `api_key` | 未设置 | Gelbooru API 密钥。所有字符须可打印，且至少有一个非空白字符。 |
+
+### 像素尺寸过滤
+
+尺寸过滤仅用于按标签下载。帖子必须满足所有已设的边界，等于边界也符合条件。被限制的维度缺失、无效或超出范围时，该帖计入 `skipped`，程序继续翻页补足 `limit`。进度总数仍采用服务端返回的标签搜索总数。
+
+同一维度同时设有上下限时，最小值必须小于或等于最大值。例如 `"height": [1080, 0]` 只要求高度至少为 1080 像素。
 
 ### API 凭据
 
@@ -110,6 +122,8 @@ python gelbooru_downloader.py --id 123456 789012 --output-root ./downloads
   "exclude": ["comic", "animated"],
   "ids": [],
   "limit": 20,
+  "width": [1920, 3840],
+  "height": [1080, 0],
   "parallel_downloads": 4,
   "output_root": "downloads",
   "delay": 1.0,
@@ -143,7 +157,7 @@ python gelbooru_downloader.py --id 123456 789012 --output-root ./downloads
 
 按 `Ctrl+C` 中断后，用同一份配置重新运行即可续跑。程序会跳过已记入清单、原文件和元数据均存在且原文件大小与记录一致的帖子。未完成的帖子会重新下载，`limit` 的新增名额也会重新计算。
 
-调整 `exclude` 只影响下一次搜索，之前下载的文件仍保存在原目录。增减 `ids` 后可继续使用 `by-id/`，已完成的 ID 在查询前跳过。找不到的 ID 会记入 `errors.jsonl`，其余 ID 继续处理。切换 API 地址时请使用新的 `output_root`，因为清单会核对原 API 地址。
+调整 `exclude` 或尺寸边界后可在原目录续跑，之前下载的文件仍会保留。增减 `ids` 后可继续使用 `by-id/`，已完成的 ID 在查询前跳过。找不到的 ID 会记入 `errors.jsonl`，其余 ID 继续处理。切换 API 地址时请使用新的 `output_root`，因为清单会核对原 API 地址。
 
 ## 常见问题
 

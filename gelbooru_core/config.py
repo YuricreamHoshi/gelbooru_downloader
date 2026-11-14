@@ -14,6 +14,7 @@ from ._validation import http_url, unsigned_int
 
 
 OFFICIAL_BASE_URL = "https://gelbooru.com"
+DIMENSION_FIELDS = ("width", "height")
 MediaConnection = Literal["reuse", "fresh", "close"]
 
 
@@ -30,6 +31,38 @@ def _is_query_term(value: object) -> bool:
 
 
 @dataclass(frozen=True)
+class DimensionFilter:
+    width: tuple[int, int] = (0, 0)
+    height: tuple[int, int] = (0, 0)
+
+    @classmethod
+    def from_config(cls, data: Mapping[str, object]) -> DimensionFilter:
+        bounds: dict[str, tuple[int, int]] = {}
+        for dimension in DIMENSION_FIELDS:
+            if dimension not in data:
+                continue
+            value = data[dimension]
+            if (
+                not isinstance(value, list) or len(value) != 2
+                or any(type(pixels) is not int or pixels < 0 for pixels in value)
+            ):
+                raise ConfigError(f"{dimension} must be an array of two nonnegative integers [min, max]")
+            minimum, maximum = value
+            if maximum and minimum > maximum:
+                raise ConfigError(f"{dimension} minimum must not exceed its maximum when both are set")
+            bounds[dimension] = (minimum, maximum)
+        return cls(**bounds)
+
+    def matches(self, metadata: Mapping[str, object]) -> bool:
+        for dimension, (minimum, maximum) in (("width", self.width), ("height", self.height)):
+            if minimum or maximum:
+                pixels = unsigned_int(metadata.get(dimension))
+                if not pixels or pixels < minimum or (maximum and pixels > maximum):
+                    return False
+        return True
+
+
+@dataclass(frozen=True)
 class Config:
     tags: list[str]
     limit: int | None
@@ -43,6 +76,7 @@ class Config:
     ids: list[int] = field(default_factory=list)
     media_connection: MediaConnection = "reuse"
     split_large_files: bool = False
+    dimensions: DimensionFilter = DimensionFilter()
 
     @classmethod
     def load(
@@ -75,6 +109,7 @@ class Config:
         fields = {
             "tags", "exclude", "ids", "limit", "parallel_downloads", "output_root", "delay",
             "retries", "base_url", "user_id", "api_key", "media_connection", "split_large_files",
+            *DIMENSION_FIELDS,
         }
         if data.keys() - fields:
             raise ConfigError("unknown config field. Allowed fields: " + ", ".join(sorted(fields)))
@@ -97,6 +132,7 @@ class Config:
         limit = data.get("limit", 0)
         if type(limit) is not int or limit < 0:
             raise ConfigError("limit must be a nonnegative integer")
+        dimensions = DimensionFilter.from_config(data)
         parallel_downloads = data.get("parallel_downloads", 1)
         if type(parallel_downloads) is not int or parallel_downloads < 1:
             raise ConfigError("parallel_downloads must be a positive integer")
@@ -135,4 +171,5 @@ class Config:
             tags, limit or None, parallel_downloads, output_base / root, float(delay), retries,
             base_url.rstrip("/"), credentials, exclude=exclude, ids=ids,
             media_connection=media_connection, split_large_files=split_large_files,
+            dimensions=dimensions,
         )
