@@ -14,15 +14,50 @@ from gelbooru_core.workflow import run
 DEFAULT_CONFIG = Path(__file__).resolve().with_name("config.json")
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+def _argument_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, argument_default=argparse.SUPPRESS)
     parser.add_argument(
-        "--config", type=Path, default=DEFAULT_CONFIG,
-        help="config file (default: config.json next to the script)",
+        "--config", type=Path, help="config file (default: config.json next to the script, if present)",
     )
-    args = parser.parse_args(argv)
+    query = parser.add_mutually_exclusive_group()
+    query.add_argument(
+        "--tag", dest="tags", action="extend", nargs="+", metavar="TAG",
+        help="search by tags, replacing the configured tags and clearing configured post IDs",
+    )
+    query.add_argument(
+        "--id", dest="ids", action="extend", nargs="+", type=int, metavar="ID",
+        help="download these post IDs instead of the configured query",
+    )
+    excludes = parser.add_mutually_exclusive_group()
+    excludes.add_argument(
+        "--exclude", action="extend", nargs="+", metavar="TAG", help="replace the configured exclusions",
+    )
+    excludes.add_argument(
+        "--no-exclude", dest="exclude", action="store_const", const=[], help="clear configured exclusions",
+    )
+    parser.add_argument("--limit", type=int, help="maximum new posts to save (0 means unlimited)")
+    parser.add_argument("--parallel-downloads", type=int, help="maximum number of download workers")
+    parser.add_argument("--output-root", help="output directory, relative to the working directory")
+    parser.add_argument("--delay", type=float, help="minimum time between requests in seconds")
+    parser.add_argument("--retries", type=int, help="maximum number of retries per request")
+    parser.add_argument("--base-url", help="Gelbooru API base URL")
+    parser.add_argument("--media-connection", choices=("reuse", "fresh", "close"), help="media connection strategy")
+    parser.add_argument(
+        "--split-large-files", action=argparse.BooleanOptionalAction, help="enable or disable large file splitting",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    overrides = vars(_argument_parser().parse_args(argv))
+    config_path = overrides.pop("config", None)
+    if "tags" in overrides:
+        overrides["ids"] = []
     try:
-        config = Config.load(args.config.absolute())
+        config = Config.load(
+            (config_path or DEFAULT_CONFIG).absolute(), overrides=overrides,
+            allow_missing=config_path is None,
+        )
         client = GelbooruClient(
             base_url=config.base_url, credentials=config.credentials,
             delay=config.delay, retries=config.retries,

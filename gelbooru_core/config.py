@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -44,9 +45,21 @@ class Config:
     split_large_files: bool = False
 
     @classmethod
-    def load(cls, path: Path) -> Config:
+    def load(
+        cls,
+        path: Path,
+        *,
+        overrides: Mapping[str, object] | None = None,
+        allow_missing: bool = False,
+    ) -> Config:
+        output_base = path.parent
         try:
             data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError as error:
+            if not allow_missing:
+                raise ConfigError(f"cannot read config file ({error.strerror})") from None
+            data = {}
+            output_base = Path.cwd()
         except OSError as error:
             raise ConfigError(f"cannot read config file ({error.strerror})") from None
         except json.JSONDecodeError as error:
@@ -55,6 +68,10 @@ class Config:
             raise ConfigError("config file must contain valid UTF-8 JSON") from None
         if not isinstance(data, dict):
             raise ConfigError("config file must contain a JSON object")
+        if overrides:
+            data.update(overrides)
+            if "output_root" in overrides:
+                output_base = Path.cwd()
         fields = {
             "tags", "exclude", "ids", "limit", "parallel_downloads", "output_root", "delay",
             "retries", "base_url", "user_id", "api_key", "media_connection", "split_large_files",
@@ -115,7 +132,7 @@ class Config:
             credentials = {"user_id": str(user_id), "api_key": api_key}
 
         return cls(
-            tags, limit or None, parallel_downloads, path.parent / root, float(delay), retries,
+            tags, limit or None, parallel_downloads, output_base / root, float(delay), retries,
             base_url.rstrip("/"), credentials, exclude=exclude, ids=ids,
             media_connection=media_connection, split_large_files=split_large_files,
         )

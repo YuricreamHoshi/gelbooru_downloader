@@ -1,4 +1,4 @@
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from email.message import Message
 from hashlib import sha256
@@ -62,13 +62,13 @@ class DownloaderTest(unittest.TestCase):
         self.output = self.root / "files" / "landscape"
         self.server.requests = []
 
-    def run_config(self, *, stdout=None, **settings):
+    def run_config(self, *, stdout=None, cli=(), **settings):
         config = {"tags": ["landscape"], "base_url": self.url, "output_root": "files",
                   "delay": 0, "retries": 0, **settings}
         self.config.write_text(json.dumps(config), encoding="utf-8")
         output = stdout if stdout is not None else StringIO()
         with redirect_stdout(output), redirect_stderr(StringIO()) as errors:
-            status = app.main(["--config", str(self.config)])
+            status = app.main(["--config", str(self.config), *cli])
         return status, output.getvalue(), errors.getvalue()
 
     def page(self, *ids, total=3):
@@ -136,6 +136,72 @@ class DownloaderTest(unittest.TestCase):
             [("/index.php", [str(page)], filtered_query) for page in range(3)],
         )
         self.assertTrue((output_dir / "3.png").is_file())
+
+    def test_cli_overrides_config_and_switches_query_modes(self):
+        def route(path, query):
+            if path != "/index.php":
+                return 200, {}, b"original"
+            if "id" in query:
+                return self.page(int(query["id"][0]), total=1)
+            return self.page(1, 2, total=2) if query["pid"] == ["0"] else self.page(total=2)
+
+        self.server.route = route
+        with patch.object(app, "run", wraps=app.run) as run:
+            status, output, error = self.run_config(
+                ids=[99], exclude=["old"], limit=1, delay=60, retries=3, split_large_files=True,
+                cli=("--tag", "landscape", "sky", "--tag", "cloud", "--exclude", "comic",
+                     "--exclude", "animated", "video", "--limit", "0", "--delay", "0",
+                     "--retries", "0", "--no-split-large-files"),
+            )
+        self.assertEqual(status, 0, error)
+        self.assertIn("downloaded=2", output)
+        self.assertFalse(run.call_args.kwargs["split_large_files"])
+        self.assertEqual(
+            [query["tags"] for path, query in self.server.requests if path == "/index.php"],
+            [["landscape sky cloud -comic -animated -video"]] * 2,
+        )
+        saved = json.loads(self.config.read_text(encoding="utf-8"))
+        self.assertEqual((saved["ids"], saved["limit"], saved["split_large_files"]), ([99], 1, True))
+
+        self.server.requests.clear()
+        config_dir = self.root / "nested"
+        config_dir.mkdir()
+        self.config = config_dir / "config.json"
+        with chdir(self.root):
+            status, _, error = self.run_config(
+                cli=("--id", "7", "8", "--id", "7", "--output-root", "cli-files"),
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(self.run_config(exclude=["old"], limit=1, cli=("--no-exclude",))[0], 0)
+        self.assertEqual(
+            [query.get("id") for path, query in self.server.requests if path == "/index.php"],
+            [["7"], ["8"], None],
+        )
+        self.assertEqual(self.server.requests[-2][1]["tags"], ["landscape"])
+        self.assertTrue((self.root / "cli-files" / "by-id" / "8.png").is_file())
+        self.assertTrue((config_dir / "files" / "landscape" / "1.png").is_file())
+
+    def test_cli_can_run_without_default_config(self):
+        def route(path, query):
+            if path == "/index.php":
+                return self.page(int(query["id"][0]), total=1)
+            return 200, {}, b"original"
+
+        self.server.route = route
+        settings = ("--id", "7", "--base-url", self.url, "--delay", "0")
+        with (
+            chdir(self.root),
+            patch.object(app, "DEFAULT_CONFIG", self.root / "missing" / "config.json"),
+            redirect_stdout(StringIO()),
+            redirect_stderr(StringIO()) as errors,
+        ):
+            self.assertEqual(app.main(["--config", str(app.DEFAULT_CONFIG), *settings]), 2)
+            with self.assertRaises(SystemExit) as conflict:
+                app.main([*settings, "--tag", "landscape"])
+            self.assertEqual(conflict.exception.code, 2)
+            self.assertEqual(self.server.requests, [])
+            self.assertEqual(app.main(list(settings)), 0, errors.getvalue())
+        self.assertTrue((self.root / "downloads" / "by-id" / "7.png").is_file())
 
     def test_long_tag_query_reuses_a_short_directory(self):
         # 64 Python characters, but 124 UTF-16 code units.

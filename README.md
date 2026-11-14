@@ -29,7 +29,7 @@ Copy-Item config.example.json config.json
 
 ### 按帖子 ID 下载
 
-从帖子链接中复制 `id=` 后面的数字，填入 `ids`。
+从帖子链接中复制 `id=` 后面的数字，填入 `ids`。例如，`index.php?page=post&s=view&id=123456` 对应的帖子 ID 是 `123456`。
 
 ```json
 {
@@ -37,7 +37,7 @@ Copy-Item config.example.json config.json
 }
 ```
 
-`ids` 非空时启用 ID 模式，`tags` 和 `exclude` 不参与查询。重复 ID 只处理一次。
+`ids` 非空时启用 ID 模式，`tags` 和 `exclude` 不参与查询。重复 ID 只处理一次。按 ID 下载也可以设置 `limit`、`parallel_downloads` 和下面的下载策略。
 
 ### 启动
 
@@ -52,6 +52,31 @@ python gelbooru_downloader.py
 ```powershell
 python gelbooru_downloader.py --config "D:/Gelbooru/landscape.json"
 ```
+
+## 命令行参数
+
+命令行显式传入的值优先于配置文件，其余字段使用配置值或程序默认值。命令行参数只作用于本次运行。
+
+```powershell
+python gelbooru_downloader.py --tag landscape sky --exclude comic animated --limit 20 --parallel-downloads 4
+python gelbooru_downloader.py --id 123456 789012 --output-root ./downloads
+```
+
+| 参数 | 对应配置或用途 |
+| --- | --- |
+| `--tag TAG [TAG ...]` | 替换 `tags`，切换到按标签下载。 |
+| `--id ID [ID ...]` | 替换 `ids`，切换到按 ID 下载。 |
+| `--exclude TAG [TAG ...]`、`--no-exclude` | 替换或清空 `exclude`。 |
+| `--limit N`、`--parallel-downloads N` | 覆盖 `limit`、`parallel_downloads`。 |
+| `--output-root PATH` | 覆盖 `output_root`，相对路径从当前工作目录解析。 |
+| `--delay SECONDS`、`--retries N` | 覆盖 `delay`、`retries`。 |
+| `--base-url URL`、`--media-connection MODE` | 覆盖 `base_url`、`media_connection`。 |
+| `--split-large-files`、`--no-split-large-files` | 开启或关闭 `split_large_files`。 |
+| `--config PATH`、`--help` | 选择配置文件或查看命令行帮助。 |
+
+`--tag`、`--id` 和 `--exclude` 均可重复使用，参数值按输入顺序合并。同一次启动只能选 `--tag` 和 `--id` 中的一个，也只能选 `--exclude` 和 `--no-exclude` 中的一个。账号和 API 密钥从配置文件读取。
+
+脚本旁没有默认配置时，可直接传入 `--tag` 或 `--id`，默认输出到当前目录的 `downloads/`。显式指定的 `--config` 必须存在，其中的相对 `output_root` 以配置文件所在目录为基准。
 
 ## 配置
 
@@ -99,15 +124,15 @@ python gelbooru_downloader.py --config "D:/Gelbooru/landscape.json"
 
 ## 下载策略
 
-**并行数和请求间隔。** `parallel_downloads` 决定有多少个下载线程可以同时工作。`delay` 决定两次请求获得发送许可之间的最短间隔，API、原文件和分块请求都共用这个间隔。已经开始的文件传输可以同时进行。程序从已就绪的请求里选择最早入队的一个。正在等待重试的请求在等待结束后才算就绪。
+**并行数和请求间隔。** `parallel_downloads` 限制同时工作的线程数，按 ID 查找和媒体传输共用这组线程。API、原文件和分块请求还共用 `delay` 指定的发起间隔。例如，并行数为 4、间隔为 1 秒时，已经开始的传输可以重叠，但新请求仍会间隔至少 1 秒发起。
 
 **媒体连接。** 默认的 `reuse` 会复用同一线程中仍可使用的连接，减少重复建连。`fresh` 为每次媒体请求新建连接。`close` 也每次新建连接，并发送 `Connection: close`。三种设置只影响媒体请求，整批耗时也取决于代理、网络和文件传输速度。
 
-**大文件分块。** `split_large_files` 默认关闭。开启后，待处理的帖子优先获得下载线程。有空闲线程时，文件至少为 4 MiB、剩余至少为 2 MiB，且原下载已观察至少 2 秒、估计还需至少 8 秒，程序才会考虑分块。只有服务端的字节范围响应通过校验，第二个线程才会接手文件尾部。每个文件最多使用两个线程，按 ID 查找也共用 `parallel_downloads` 的额度。分块合并后计为一个下载成功的帖子。
+**大文件分块。** 设为 `"split_large_files": true` 且 `parallel_downloads` 至少为 2 时，程序才会尝试分块。待处理的帖子优先获得线程。还有空闲线程时，程序会检查文件是否至少为 4 MiB、剩余是否至少为 2 MiB，以及传输观察至少 2 秒后是否预计还需 8 秒以上，或近期没有收到数据。服务端的字节范围响应通过校验后，第二个线程才会接手文件尾部。无法分块时，程序可继续用单线程传输。分块合并后只占一个 `limit` 名额。
 
 ## 下载结果与续跑
 
-交互式终端会显示下载计数和合计速度。支持多行显示的终端还会列出 API 查询和各文件的当前阶段，例如排队、建连和等待重试。开始传输后，文件行显示进度条、已接收大小和速度。总大小未知时显示 `?`。
+交互式终端会显示下载计数和合计速度。支持多行显示的终端还会列出 API 查询和各文件的当前阶段，例如排队、建连和等待重试。开始传输后，文件行显示进度条、已接收大小和速度。总大小未知时显示 `?`，传输结束后对应行会清除。
 
 按标签下载时，程序在 `output_root` 下按 `tags` 的顺序建立子目录。三个或更多标签的组合名称过长时使用 `query-<摘要>`，完整标签仍保存在清单中。按 ID 下载的结果统一保存在 `<output_root>/by-id/`。目录内包含以下文件。
 
@@ -127,4 +152,5 @@ python gelbooru_downloader.py --config "D:/Gelbooru/landscape.json"
 | 出现 `Config error` | 检查读取的是哪份配置。若报错给出行号和列号，先修正该处的 JSON 语法，再对照配置表核对字段和值的类型。 |
 | API 返回 `401` 或 `403` | 核对 `user_id` 和 `api_key` 是否成对填写、是否取自同一账号，以及 `base_url` 是否指向预期的服务。 |
 | 持续收到 `HTTP 429` | 这是服务器限流。程序会暂停后续请求，按服务器提供的 `Retry-After` 或自身退避时间等待。重试耗尽后本次运行会停止。稍后再运行，反复遇到限流时可调大 `delay`。 |
+| 并行数调高后仍在排队 | 查看 `delay` 和终端显示的请求阶段。并行数决定可同时处理的任务数，新请求仍受全局间隔和限流等待约束。 |
 | 有帖子下载失败 | 查看对应下载目录下的 `errors.jsonl`。处理问题后重新运行，程序会跳过已完成的帖子。 |
