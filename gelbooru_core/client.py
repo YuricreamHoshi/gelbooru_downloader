@@ -1,10 +1,11 @@
 """Gelbooru post queries and original media transfers."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import partial
 import hashlib
 from http.client import HTTPException, HTTPResponse
 from itertools import count
@@ -39,6 +40,10 @@ class RateLimited(DownloadError):
 
 
 class PostNotFound(DownloadError):
+    pass
+
+
+class PaginationLimitError(DownloadError):
     pass
 
 
@@ -91,6 +96,19 @@ def _retry_after(value: str | None) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+def _cursor_direction(base_url: str, tags: list[str]) -> str | None:
+    if base_url != config.OFFICIAL_BASE_URL:
+        return None
+    if any(tag.lstrip("-~").lower().startswith("id:") for tag in tags):
+        return None
+    sorts = [tag.lower() for tag in tags if tag.lstrip("-~").lower().startswith("sort:")]
+    if not sorts:
+        return "<"
+    if len(sorts) == 1:
+        return {"sort:id": "<", "sort:id:desc": "<", "sort:id:asc": ">"}.get(sorts[0])
+    return None
 
 
 class GelbooruClient:
@@ -189,6 +207,55 @@ class GelbooruClient:
         identity = [post.id or raw for post, raw in zip(posts, raw_posts)]
         fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).digest()
         return Page(posts, total, fingerprint)
+
+    def iter_pages(
+        self, tags: list[str], *, on_stage: Callable[[int, RequestStage, int], None] | None = None,
+    ) -> Iterator[Page]:
+        """Keep ID-ordered official searches at offset zero; preserve other query semantics."""
+        direction = _cursor_direction(self._base_url, tags)
+        query = tags.copy()
+        if direction is not None and not any(tag.lower().startswith("sort:") for tag in query):
+            query.append("sort:id:desc")
+        boundary = None
+        seen_pages: set[bytes] = set()
+        for logical_page in count():
+            request_tags = query if boundary is None else [*query, f"id:{direction}{boundary}"]
+            api_pid = logical_page if direction is None else 0
+            try:
+                page = self.fetch_page(
+                    request_tags, api_pid,
+                    on_stage=partial(on_stage, logical_page) if on_stage is not None else None,
+                )
+            except PaginationLimitError:
+                strategy = "offset" if direction is None else "ID cursor"
+                advice = (
+                    "Narrow the query or use default/ID ordering without custom ID filters on Gelbooru."
+                    if direction is None else "The server rejected an ID cursor query."
+                )
+                raise PaginationLimitError(
+                    f"API rejected deep pagination (pid={api_pid}, strategy={strategy}). {advice}"
+                ) from None
+            if page.posts:
+                if page.fingerprint in seen_pages:
+                    raise DownloadError("API returned a repeated page")
+                seen_pages.add(page.fingerprint)
+                if direction is not None:
+                    post_ids = [post.id for post in page.posts if post.id is not None]
+                    ascending = direction == ">"
+                    if not post_ids or any(
+                        left >= right if ascending else left <= right
+                        for left, right in zip(post_ids, post_ids[1:])
+                    ):
+                        raise DownloadError("API returned invalid ID order for cursor pagination")
+                    if boundary is not None and any(
+                        post_id <= boundary if ascending else post_id >= boundary for post_id in post_ids
+                    ):
+                        raise DownloadError("API did not advance the ID pagination boundary")
+                    # Advance over the whole response, including completed and failed downloads.
+                    boundary = post_ids[-1]
+            yield page
+            if not page.posts:
+                return
 
     def fetch_post(self, post_id: int, *, on_stage: StageReporter | None = None) -> Post:
         raw_posts, _ = self._fetch(
@@ -347,10 +414,14 @@ def _read_page(
 ) -> tuple[list[object], int | None]:
     report("receiving")
     try:
-        payload = json.load(response)
+        raw = response.read()
     except OSError as error:
         raise URLError(error) from None
+    try:
+        payload = json.loads(raw)
     except (UnicodeError, ValueError, RecursionError):
+        if raw.lstrip().startswith(b"Too deep!"):
+            raise PaginationLimitError(f"API rejected deep pagination (pid={pid})") from None
         raise DownloadError("API returned invalid JSON") from None
     if payload == []:
         return [], None

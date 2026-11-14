@@ -62,7 +62,6 @@ def run(
 ) -> dict[str, int]:
     counts = {"downloaded": 0, "skipped": 0, "failed": 0}
     seen_posts: set[int] = set()
-    seen_pages: set[bytes] = set()
     total = None
     received_bytes = 0
     active: dict[int, TransferProgress] = {}
@@ -214,6 +213,7 @@ def run(
         path.unlink(missing_ok=True)
         parts.remove(path)
 
+    pages = client.iter_pages(tags, on_stage=update_api_stage)
     try:
         for pid in count():
             posts: Iterator[tuple[int, Post | None]]
@@ -221,16 +221,13 @@ def run(
                 total = len(ids)
                 posts = id_candidates(ids)
             else:
-                page = client.fetch_page(tags, pid, on_stage=partial(update_api_stage, pid))
+                page = next(pages)
                 api_progress = None
                 if pid == 0:
                     total = page.total
                 if not page.posts:
                     report("empty")
                     return counts
-                if page.fingerprint in seen_pages:
-                    raise DownloadError("API returned a repeated page")
-                seen_pages.add(page.fingerprint)
                 posts = candidates(page.posts)
 
             report("start")

@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 import gelbooru_downloader as app
 from gelbooru_core import config as app_config
 from gelbooru_core import transport
-from gelbooru_core.client import DownloadError, GelbooruClient
+from gelbooru_core.client import DownloadError, GelbooruClient, PaginationLimitError
 from gelbooru_core.ranges import PieceCancelled, RangeTransfer, _Representation
 from gelbooru_core.storage import DownloadStore
 
@@ -151,6 +151,166 @@ class DownloaderTest(unittest.TestCase):
             [json.loads(path.read_text())["query"]["tags"] for path in manifests],
             [tags, tags[::-1]],
         )
+
+    def test_cursor_pagination_passes_depth_limit_and_short_pages(self):
+        def route(_path, query):
+            if int(query["pid"][0]) > 10:
+                return 200, {"Content-Type": "text/html"}, b"Too deep! Pull it back some."
+            terms = query["tags"][0].split()
+            ascending = "sort:id:asc" in terms
+            ids = list(range(1, 1206)) if ascending else list(range(1205, 0, -1))
+            boundary = next((term for term in terms if term.startswith("id:")), None)
+            if boundary:
+                bound = int(boundary[4:])
+                ids = [post_id for post_id in ids if (post_id > bound if ascending else post_id < bound)]
+            if not ids:
+                return 200, {}, {"@attributes": {"count": 0}}
+            # A short first response must not terminate traversal.
+            return self.page(*ids[:100 if boundary else 3], total=len(ids))
+
+        self.server.route = route
+        for sort in (None, "sort:id", "sort:id:desc", "sort:id:asc"):
+            with self.subTest(sort=sort), patch.object(app_config, "OFFICIAL_BASE_URL", self.url):
+                self.server.requests.clear()
+                tags = ["landscape", "-comic"] + ([sort] if sort else [])
+                original = tags.copy()
+                client = GelbooruClient(base_url=self.url, credentials={}, delay=0, retries=0)
+                try:
+                    pages = list(client.iter_pages(tags))
+                finally:
+                    client.close()
+                expected = list(range(1, 1206)) if sort == "sort:id:asc" else list(range(1205, 0, -1))
+                self.assertEqual([post.id for page in pages for post in page.posts], expected)
+                self.assertEqual(pages[-1].posts, [])
+                self.assertEqual(tags, original)
+                self.assertTrue(all(query["pid"] == ["0"] for _, query in self.server.requests))
+                self.assertTrue(all("-comic" in query["tags"][0].split() for _, query in self.server.requests))
+
+    def test_cursor_resume_failed_slots_and_interrupt_keep_query_identity(self):
+        fail_four = True
+
+        def route(path, query):
+            if path == "/index.php":
+                bound = next((int(term[4:]) for term in query["tags"][0].split()
+                              if term.startswith("id:<")), 7)
+                ids = [post_id for post_id in range(6, 0, -1) if post_id < bound]
+                return self.page(*ids[:2], total=len(ids))
+            if path == "/media/4.png" and fail_four:
+                return 404, {}, b"missing"
+            return 200, {}, b"image"
+
+        class Progress:
+            def __init__(self, interrupt=False):
+                self.interrupt = interrupt
+                self.totals = set()
+                self.labels = set()
+
+            def __call__(self, _counts, total, phase, _bytes, transfers):
+                if total is not None:
+                    self.totals.add(total)
+                self.labels.update(t.filename for t in transfers if t.is_api)
+                if self.interrupt and phase == "page":
+                    raise KeyboardInterrupt()
+
+            def finish(self):
+                pass
+
+        self.server.route = route
+        with patch.object(app_config, "OFFICIAL_BASE_URL", self.url):
+            self.assertEqual(self.run_config(limit=2, parallel_downloads=2)[0], 0)
+            progress = Progress()
+            with patch.object(app, "TerminalProgress", return_value=progress):
+                status, output, error = self.run_config(limit=1, parallel_downloads=2, exclude=["comic"])
+            self.assertEqual(status, 0, error)
+            self.assertIn("downloaded=1 skipped=2 failed=1", output)
+            self.assertEqual(progress.totals, {6})
+            self.assertIn("API page 2", progress.labels)
+            manifest = json.loads((self.output / "manifest.json").read_text())
+            self.assertEqual(manifest["query"], {"tags": ["landscape"], "base_url": self.url})
+            self.assertEqual(set(manifest["posts"]), {"6", "5", "3"})
+            failure = json.loads((self.output / "errors.jsonl").read_text())
+            self.assertEqual(failure["post_id"], 4)
+
+            fail_four = False
+            status, output, error = self.run_config(limit=1)
+            self.assertEqual(status, 0, error)
+            self.assertIn("downloaded=1 skipped=2 failed=0", output)
+            self.assertTrue((self.output / "4.png").is_file())
+
+            with patch.object(app, "TerminalProgress", return_value=Progress(interrupt=True)):
+                self.assertEqual(self.run_config(output_root="interrupted", parallel_downloads=2)[0], 130)
+            self.server.requests.clear()
+            status, output, error = self.run_config(output_root="interrupted", limit=1)
+            self.assertEqual(status, 0, error)
+            self.assertIn("downloaded=1 skipped=2 failed=0", output)
+            self.assertEqual([path for path, _ in self.server.requests if path != "/index.php"], ["/media/4.png"])
+            self.assertFalse(list(self.root.rglob("*.part")))
+
+    def test_pagination_preserves_other_queries_and_rejects_invalid_progress(self):
+        self.server.route = lambda _path, query: self.page(
+            *({0: (6, 5), 1: (4, 3)}.get(int(query["pid"][0]), ())), total=4,
+        )
+        for official, extra in (
+            (False, []), (True, ["sort:score"]), (True, ["sort:random"]),
+            (True, ["id:<10"]), (True, ["-id:>10"]),
+            (True, ["sort:id:asc", "sort:id:desc"]),
+        ):
+            with self.subTest(official=official, extra=extra), (
+                patch.object(app_config, "OFFICIAL_BASE_URL", self.url) if official else nullcontext()
+            ):
+                self.server.requests.clear()
+                tags = ["landscape", *extra]
+                client = GelbooruClient(base_url=self.url, credentials={}, delay=0, retries=0)
+                try:
+                    self.assertEqual(sum(len(page.posts) for page in client.iter_pages(tags)), 4)
+                finally:
+                    client.close()
+                self.assertEqual([query["pid"] for _, query in self.server.requests], [["0"], ["1"], ["2"]])
+                self.assertTrue(all(query["tags"] == [" ".join(tags)] for _, query in self.server.requests))
+
+        for responses, message in (
+            (((6, 5), (6, 5)), "repeated page"),
+            (((6, 5), (7, 4)), "pagination boundary"),
+            (((5, 6),), "invalid ID order"),
+            (((0,),), "invalid ID order"),
+        ):
+            with self.subTest(responses=responses), patch.object(app_config, "OFFICIAL_BASE_URL", self.url):
+                rows = iter(responses)
+                self.server.route = lambda _path, _query: self.page(*next(rows), total=9)
+                client = GelbooruClient(base_url=self.url, credentials={}, delay=0, retries=0)
+                try:
+                    with self.assertRaisesRegex(DownloadError, message):
+                        list(client.iter_pages(["landscape"]))
+                finally:
+                    client.close()
+
+    def test_api_depth_limit_is_distinct_and_does_not_retry(self):
+        client = GelbooruClient(base_url=self.url, credentials={}, delay=0, retries=3)
+        self.addCleanup(client.close)
+        for body, expected in (
+            (b" \nToo deep! Pull it back some.", PaginationLimitError),
+            (b"<html>temporary error</html>", DownloadError),
+            (b'{"message":"Too deep!"}', DownloadError),
+        ):
+            with self.subTest(body=body):
+                self.server.requests.clear()
+                self.server.route = lambda _path, _query: (200, {"Content-Type": "text/html"}, body)
+                with self.assertRaises(DownloadError) as caught:
+                    client.fetch_page(["landscape"], 11)
+                self.assertIs(type(caught.exception), expected)
+                self.assertEqual(len(self.server.requests), 1)
+                if expected is PaginationLimitError:
+                    self.assertIn("pid=11", str(caught.exception))
+
+        self.server.route = lambda _path, _query: (200, {}, b"Too deep! Pull it back some.")
+        status, output, error = self.run_config(retries=3)
+        self.assertEqual(status, 1)
+        self.assertIn("pid=0, strategy=offset", error)
+        self.assertNotIn("Finished:", output)
+        self.assertNotIn("invalid JSON", error)
+
+        self.server.route = lambda _path, _query: (200, {"Content-Type": "text/html"}, self.page(1)[2])
+        self.assertEqual(client.fetch_page(["landscape"], 0).posts[0].id, 1)
 
     def test_downloads_by_id_and_skips_completed_ids_before_lookup(self):
         def route(path, query):
