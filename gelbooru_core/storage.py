@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path, PureWindowsPath
 import re
+from tempfile import NamedTemporaryFile
 
 
 class StorageError(RuntimeError):
@@ -34,31 +35,44 @@ def _query_folder(tags: list[str]) -> str:
 
 
 def _write_json(path: Path, data: dict) -> None:
-    temporary = path.with_name(f".{path.name}.tmp")
+    temporary = None
     try:
-        with temporary.open("w", encoding="utf-8") as output:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as output:
+            temporary = Path(output.name)
             json.dump(data, output, ensure_ascii=True, indent=2)
             output.write("\n")
         temporary.replace(path)
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
-def _load_manifest(path: Path, query: dict) -> dict:
+def _read_manifest(path: Path) -> dict:
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        manifest = {"version": 1, "query": query, "posts": {}}
-        _write_json(path, manifest)
-        return manifest
     except (UnicodeError, ValueError, RecursionError):
         raise StorageError("cannot read existing manifest.json") from None
     if (
         not isinstance(manifest, dict)
-        or manifest.get("version") != 1
+        or type(manifest.get("version")) is not int
+        or manifest["version"] != 1
+        or not isinstance(manifest.get("query"), dict)
         or not isinstance(manifest.get("posts"), dict)
     ):
         raise StorageError("invalid manifest.json")
+    return manifest
+
+
+def _load_manifest(path: Path, query: dict) -> dict:
+    try:
+        manifest = _read_manifest(path)
+    except FileNotFoundError:
+        manifest = {"version": 1, "query": query, "posts": {}}
+        _write_json(path, manifest)
+        return manifest
     if manifest.get("query") != query:
         raise StorageError("output directory belongs to a different query or API base URL")
     return manifest
@@ -78,6 +92,12 @@ class DownloadStore:
         self._manifest_path = self._directory / "manifest.json"
         self._manifest = _load_manifest(self._manifest_path, query)
         self._posts = self._manifest["posts"]
+
+    def is_deleted(self, post_id: int) -> bool:
+        record = self._posts.get(str(post_id))
+        # Pending operations also suppress downloads. Even an invalid deletion
+        # marker must not silently permit replacing a user's deleted post.
+        return isinstance(record, dict) and "deletion" in record
 
     def is_completed(self, post_id: int) -> bool:
         record = self._posts.get(str(post_id))
@@ -106,6 +126,8 @@ class DownloadStore:
             return False
 
     def prepare(self, post_id: int, extension: str) -> Path:
+        if self.is_deleted(post_id):
+            raise StorageError(f"post {post_id} has a deletion record")
         key = str(post_id)
         if key in self._posts:
             # Remove stale completion before publishing any replacement files.

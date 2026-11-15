@@ -135,7 +135,11 @@ def run(
                 continue
             else:
                 seen_posts.add(post_id)
-                if dimensions.matches(post.metadata) and not store.is_completed(post_id):
+                if (
+                    dimensions.matches(post.metadata)
+                    and not store.is_deleted(post_id)
+                    and not store.is_completed(post_id)
+                ):
                     yield post_id, post
                     continue
                 counts["skipped"] += 1
@@ -143,7 +147,7 @@ def run(
 
     def id_candidates(post_ids: list[int]) -> Iterator[tuple[int, None]]:
         for post_id in post_ids:
-            if store.is_completed(post_id):
+            if store.is_deleted(post_id) or store.is_completed(post_id):
                 counts["skipped"] += 1
                 report("post")
             else:

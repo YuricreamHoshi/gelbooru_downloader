@@ -603,6 +603,40 @@ class DownloaderTest(unittest.TestCase):
         self.assertEqual((entry["size"], entry["sha256"]), (len(body), sha256(body).hexdigest()))
         self.assertEqual((metadata["id"], metadata["tags"], metadata["width"]), (7, "landscape", 64))
 
+    def test_deleted_and_restored_posts_stay_skipped_on_resume(self):
+        def route(path, query):
+            if path == "/index.php":
+                ids = (int(query["id"][0]),) if "id" in query else (1, 2)
+                response = self.page(*ids if query.get("pid", ["0"]) == ["0"] else (), total=2)
+                for post in response[2]["post"]:
+                    post["tags"] = "landscape comic" if post["id"] == 1 else "landscape"
+                return response
+            return 200, {}, b"image"
+
+        self.server.route = route
+        for settings, folder in (({}, self.output), ({"ids": [1, 2]}, self.output.parent / "by-id")):
+            with self.subTest(settings=settings):
+                self.assertEqual(self.run_config(**settings)[0], 0)
+                for command, present in (("delete", False), ("restore", True), ("delete", False), ("purge", False), ("restore", False)):
+                    selector = ["--id", "1"] if (command == "delete") == bool(settings) else ["--tag", "comic"]
+                    with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                        self.assertEqual(app.main([command, "--directory", str(folder), *selector]), 0)
+                    self.server.requests = []
+                    status, output, error = self.run_config(**settings)
+                    self.assertEqual(status, 0, error)
+                    self.assertIn("downloaded=0 skipped=2 failed=0", output)
+                    self.assertEqual((folder / "1.png").exists(), present)
+                    record = json.loads((folder / "manifest.json").read_text())["posts"]["1"]
+                    if present:
+                        self.assertNotIn("deletion", record)
+                    else:
+                        self.assertIn("deletion", record)
+                    self.assertTrue((folder / "2.png").is_file())
+                    if settings:
+                        self.assertEqual(self.server.requests, [])
+                    else:
+                        self.assertTrue(all(path == "/index.php" for path, _ in self.server.requests))
+
     def test_large_media_splits_and_handles_range_responses(self):
         size = 6 * 1024 * 1024
         data = (bytes(range(251)) * (size // 251 + 1))[:size]

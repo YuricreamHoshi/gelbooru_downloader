@@ -159,6 +159,68 @@ python gelbooru_downloader.py --id 123456 789012 --output-root ./downloads
 
 调整 `exclude` 或尺寸边界后可在原目录续跑，之前下载的文件仍会保留。增减 `ids` 后可继续使用 `by-id/`，已完成的 ID 在查询前跳过。找不到的 ID 会记入 `errors.jsonl`，其余 ID 继续处理。切换 API 地址时请使用新的 `output_root`，因为清单会核对原 API 地址。
 
+## 按 tag 或 ID 清理本地文件
+
+清理分为两步：`delete` 将原文件及对应 JSON 移入当前目录的 `.trash/` 子文件夹；`purge` 才永久删除暂存的文件。可以多次执行 `delete` 清理不同标签或帖子 ID，已经暂存的帖子会跳过。
+
+指定包含 `manifest.json` 的单个下载结果目录，例如 `downloads/landscape` 或 `downloads/by-id`，不要指定它们的父目录 `downloads`。命令只处理清单内的帖子，不递归普通子目录，也不处理未记入清单的文件。
+
+```powershell
+# 先预览，文件和清单均不会改变
+python gelbooru_downloader.py delete --directory "./downloads/landscape" --tag comic animated --dry-run
+
+# 第一次：移入 .trash
+python gelbooru_downloader.py delete --directory "./downloads/landscape" --tag comic animated
+
+# 第二次：预览并永久删除 .trash 中匹配的帖子
+python gelbooru_downloader.py purge --directory "./downloads/landscape" --tag comic animated --dry-run
+python gelbooru_downloader.py purge --directory "./downloads/landscape" --tag comic animated
+```
+
+也可以按帖子 ID 选择要删除的文件，两个阶段均支持多个 ID 和 `--dry-run`：
+
+```powershell
+python gelbooru_downloader.py delete --directory "./downloads/by-id" --id 123456 789012 --dry-run
+python gelbooru_downloader.py delete --directory "./downloads/by-id" --id 123456 789012
+python gelbooru_downloader.py purge --directory "./downloads/by-id" --id 123456 789012 --dry-run
+python gelbooru_downloader.py purge --directory "./downloads/by-id" --id 123456 789012
+```
+
+每次必须选择 `--tag` 或 `--id` 中的一个，不能混用。`--id` 接受正整数，也可以重复使用，例如 `--id 123456 --id 789012`；重复 ID 只处理一次。按 ID 清理只检查所选帖子，清单中不存在的 ID 会显示提示并计入 `skipped`，不会根据同名文件直接删除。首次逻辑删除仍会校验对应 JSON 和原文件。按 ID 清理适用于任意下载结果目录，不限于 `by-id/`。两个阶段可以采用不同的选择方式，例如先按 tag 暂存，再按 ID 永久删除其中几个帖子。
+
+`--directory` 的相对路径从当前工作目录解析。`--tag` 可以重复使用，例如 `--tag comic --tag animated`。多个 tag 按“任意一个匹配”处理，使用帖子 JSON 的 `tags` 字段，区分大小写并匹配完整标签：`comic` 不匹配 `comic_strip`。不根据文件名、目录名或 `query_tags` 判断，也不解释通配符、排除词或 `rating:general` 等搜索表达式。永久删除和中断后的重试使用首次逻辑删除时保存的标签快照。
+
+两个命令完全离线，不读取 `config.json`，不需要 API 凭据。`purge` 只操作 `.trash` 内已记录的帖子，根目录中的正常文件不会被永久删除。命令显示每个匹配帖子的操作，并按帖子统计 `matched`、`moved`、`purged`、`skipped` 和 `failed`；预览时 `moved` 和 `purged` 均为零。存在失败时退出码为 `1`，其余可处理的帖子继续执行。
+
+清单会保留删除记录，因此无论逻辑删除还是永久删除，在同一目录按标签或 ID 续跑都会跳过这些帖子，避免自动下载回来。删除记录仅作用于当前目录；需要恢复暂存文件时使用下面的 `restore` 命令。
+
+中断或文件权限错误后，可以重新执行相同命令继续。若提示逻辑删除未完成，先重试 `delete`，再运行 `purge`。程序会校验文件大小及 SHA-256，拒绝覆盖同名目标、操作越界路径或跟随暂存目录及文件的链接；文件被手动修改或清单损坏时会报错。**同一目录中的下载和清理命令必须串行运行**，不支持多个进程同时修改清单。
+
+## 恢复暂存文件
+
+`restore` 将 `.trash/` 中的原文件和对应 JSON 移回下载结果目录，保持名称和内容。恢复成功后清除该帖的删除标记，保留原下载记录；之后按普通已下载帖子处理，下载器会跳过完整文件，也可以再次删除该帖。
+
+```powershell
+# 按 ID 预览并恢复；重复 ID 只处理一次
+python gelbooru_downloader.py restore --directory "./downloads/by-id" --id 123456 789012 --dry-run
+python gelbooru_downloader.py restore --directory "./downloads/by-id" --id 123456 789012
+
+# 按删除时保存的标签恢复，任意一个完整标签匹配即可
+python gelbooru_downloader.py restore --directory "./downloads/landscape" --tag comic animated
+
+# 预览并恢复该目录内所有可恢复的帖子
+python gelbooru_downloader.py restore --directory "./downloads/landscape" --all --dry-run
+python gelbooru_downloader.py restore --directory "./downloads/landscape" --all
+```
+
+每次必须选择 `--tag`、`--id`、`--all` 中的一个，不能混用。`--all` 只用于 `restore`；所有选择方式均支持 `--dry-run`，预览不修改文件或清单。恢复仅处理指定目录清单中的帖子，不递归普通子目录，不操作未记录的文件，完全离线且不读取下载配置。
+
+逻辑删除中断后，即使原文件和 JSON 分别位于根目录与 `.trash`，也可以直接恢复。永久删除中断的帖子只有两个文件都仍完整时才能恢复。已经永久删除的帖子会提示无法恢复、计入 `skipped`，并保留删除记录，不会解除下载限制或重新下载。未删除、已恢复或清单中不存在的指定 ID 也会跳过。
+
+恢复前会检查两个文件的大小和 SHA-256。同一文件在根目录和 `.trash` 同时存在时，即使内容相同也按冲突处理，不覆盖任何一份。缺失文件、内容不符、越界路径、符号链接、目录联接和权限错误会报错，其余帖子继续处理。
+
+恢复中断后重新执行 `restore` 即可继续；在完成之前，下载器仍跳过该帖，`delete` 和 `purge` 会提示先完成恢复。命令按帖子统计 `matched`、`restored`、`skipped` 和 `failed`，预览时 `restored` 为零，有失败时退出码为 `1`。**同一目录中的下载、删除和恢复必须串行运行。**
+
 ## 常见问题
 
 | 现象 | 处理办法 |
