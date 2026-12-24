@@ -4,12 +4,12 @@
 
 ## 快速开始
 
-使用 Python 3.12 或更高版本。程序只使用 Python 标准库。
+使用 Python 3.12 或更高版本。程序只使用 Python 标准库。下文命令均使用 `python3`（Windows 环境下通常使用 `python` 或 `py`）。
 
-首次使用时，在项目目录打开 PowerShell，将 [config.example.json](config.example.json) 复制为本地配置。
+首次使用时，在项目目录打开终端，将 [config.example.json](config.example.json) 复制为本地配置。
 
-```powershell
-Copy-Item config.example.json config.json
+```sh
+cp config.example.json config.json
 ```
 
 选择下面一种方式填写 `config.json`。
@@ -43,24 +43,24 @@ Copy-Item config.example.json config.json
 
 保存配置后运行下载器。
 
-```powershell
-python gelbooru_downloader.py
+```sh
+python3 gelbooru_downloader.py
 ```
 
 下载器默认读取脚本旁的 `config.json`，结果保存在该配置所在目录的 `downloads/` 下。要使用另一份配置，将下面的路径替换为你的配置文件路径。
 
-```powershell
-python gelbooru_downloader.py --config "D:/Gelbooru/landscape.json"
+```sh
+python3 gelbooru_downloader.py --config "/path/to/gelbooru/landscape.json"
 ```
 
 ## 命令行参数
 
 命令行显式传入的值优先于配置文件，其余字段使用配置值或程序默认值。命令行参数只作用于本次运行。
 
-```powershell
-python gelbooru_downloader.py --tag landscape sky --exclude comic animated --limit 20 --parallel-downloads 4
-python gelbooru_downloader.py --tag landscape --width 1920 3840 --height 1080 0
-python gelbooru_downloader.py --id 123456 789012 --output-root ./downloads
+```sh
+python3 gelbooru_downloader.py --tag landscape sky --exclude comic animated --limit 20 --parallel-downloads 4
+python3 gelbooru_downloader.py --tag landscape --width 1920 3840 --height 1080 0
+python3 gelbooru_downloader.py --id 123456 789012 --output-root ./downloads
 ```
 
 | 参数 | 对应配置或用途 |
@@ -95,7 +95,7 @@ python gelbooru_downloader.py --id 123456 789012 --output-root ./downloads
 | `width` | `[0, 0]` | 像素宽度区间 `[最小值, 最大值]`。两项均为非负整数，`0` 表示该边界不限。 |
 | `height` | `[0, 0]` | 像素高度区间 `[最小值, 最大值]`。两项均为非负整数，`0` 表示该边界不限。 |
 | `parallel_downloads` | `1` | 正整数。设置下载线程总数，`1` 表示逐个下载。 |
-| `output_root` | `"downloads"` | 非空目录路径，例如 `"D:/Gelbooru"`。相对路径以配置文件所在目录为基准。 |
+| `output_root` | `"downloads"` | 非空目录路径，例如 `"/path/to/gelbooru"`。相对路径以配置文件所在目录为基准。 |
 | `delay` | `1.0` | 大于等于 0 的有限数字，单位为秒。`0` 取消常规请求间隔。 |
 | `retries` | `3` | 非负整数。每个请求最多重试的次数，初次尝试另计。`0` 表示只尝试一次。 |
 | `media_connection` | `"reuse"` | 媒体连接方式，可选 `"reuse"`、`"fresh"` 或 `"close"`。 |
@@ -165,25 +165,25 @@ python gelbooru_downloader.py --id 123456 789012 --output-root ./downloads
 
 指定包含 `manifest.json` 的单个下载结果目录，例如 `downloads/landscape` 或 `downloads/by-id`，不要指定它们的父目录 `downloads`。命令只处理清单内的帖子，不递归普通子目录，也不处理未记入清单的文件。
 
-```powershell
+```sh
 # 先预览，文件和清单均不会改变
-python gelbooru_downloader.py delete --directory "./downloads/landscape" --tag comic animated --dry-run
+python3 gelbooru_downloader.py delete --directory "./downloads/landscape" --tag comic animated --dry-run
 
 # 第一次：移入 .trash
-python gelbooru_downloader.py delete --directory "./downloads/landscape" --tag comic animated
+python3 gelbooru_downloader.py delete --directory "./downloads/landscape" --tag comic animated
 
 # 第二次：预览并永久删除 .trash 中匹配的帖子
-python gelbooru_downloader.py purge --directory "./downloads/landscape" --tag comic animated --dry-run
-python gelbooru_downloader.py purge --directory "./downloads/landscape" --tag comic animated
+python3 gelbooru_downloader.py purge --directory "./downloads/landscape" --tag comic animated --dry-run
+python3 gelbooru_downloader.py purge --directory "./downloads/landscape" --tag comic animated
 ```
 
 也可以按帖子 ID 选择要删除的文件，两个阶段均支持多个 ID 和 `--dry-run`：
 
-```powershell
-python gelbooru_downloader.py delete --directory "./downloads/by-id" --id 123456 789012 --dry-run
-python gelbooru_downloader.py delete --directory "./downloads/by-id" --id 123456 789012
-python gelbooru_downloader.py purge --directory "./downloads/by-id" --id 123456 789012 --dry-run
-python gelbooru_downloader.py purge --directory "./downloads/by-id" --id 123456 789012
+```sh
+python3 gelbooru_downloader.py delete --directory "./downloads/by-id" --id 123456 789012 --dry-run
+python3 gelbooru_downloader.py delete --directory "./downloads/by-id" --id 123456 789012
+python3 gelbooru_downloader.py purge --directory "./downloads/by-id" --id 123456 789012 --dry-run
+python3 gelbooru_downloader.py purge --directory "./downloads/by-id" --id 123456 789012
 ```
 
 每次必须选择 `--tag` 或 `--id` 中的一个，不能混用。`--id` 接受正整数，也可以重复使用，例如 `--id 123456 --id 789012`；重复 ID 只处理一次。按 ID 清理只检查所选帖子，清单中不存在的 ID 会显示提示并计入 `skipped`，不会根据同名文件直接删除。首次逻辑删除仍会校验对应 JSON 和原文件。按 ID 清理适用于任意下载结果目录，不限于 `by-id/`。两个阶段可以采用不同的选择方式，例如先按 tag 暂存，再按 ID 永久删除其中几个帖子。
@@ -200,17 +200,17 @@ python gelbooru_downloader.py purge --directory "./downloads/by-id" --id 123456 
 
 `restore` 将 `.trash/` 中的原文件和对应 JSON 移回下载结果目录，保持名称和内容。恢复成功后清除该帖的删除标记，保留原下载记录；之后按普通已下载帖子处理，下载器会跳过完整文件，也可以再次删除该帖。
 
-```powershell
+```sh
 # 按 ID 预览并恢复；重复 ID 只处理一次
-python gelbooru_downloader.py restore --directory "./downloads/by-id" --id 123456 789012 --dry-run
-python gelbooru_downloader.py restore --directory "./downloads/by-id" --id 123456 789012
+python3 gelbooru_downloader.py restore --directory "./downloads/by-id" --id 123456 789012 --dry-run
+python3 gelbooru_downloader.py restore --directory "./downloads/by-id" --id 123456 789012
 
 # 按删除时保存的标签恢复，任意一个完整标签匹配即可
-python gelbooru_downloader.py restore --directory "./downloads/landscape" --tag comic animated
+python3 gelbooru_downloader.py restore --directory "./downloads/landscape" --tag comic animated
 
 # 预览并恢复该目录内所有可恢复的帖子
-python gelbooru_downloader.py restore --directory "./downloads/landscape" --all --dry-run
-python gelbooru_downloader.py restore --directory "./downloads/landscape" --all
+python3 gelbooru_downloader.py restore --directory "./downloads/landscape" --all --dry-run
+python3 gelbooru_downloader.py restore --directory "./downloads/landscape" --all
 ```
 
 每次必须选择 `--tag`、`--id`、`--all` 中的一个，不能混用。`--all` 只用于 `restore`；所有选择方式均支持 `--dry-run`，预览不修改文件或清单。恢复仅处理指定目录清单中的帖子，不递归普通子目录，不操作未记录的文件，完全离线且不读取下载配置。
